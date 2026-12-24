@@ -372,7 +372,7 @@ export default function FloodApp() {
         <>
           <main className="card rise absolute bottom-5 left-5 top-5 flex w-[410px] max-w-[calc(100vw-40px)] flex-col">
             <div className="px-6 pt-5">
-              <div className="flex items-center justify-between"><span className="text-xl font-extrabold tracking-tight">Rainbill</span><button onClick={() => setSheet("about")} className="link text-sm">About the numbers</button></div>
+              <div className="flex items-center justify-between"><span className="text-xl font-extrabold tracking-tight">Karachi Rain</span><button onClick={() => setSheet("about")} className="link text-sm">About the numbers</button></div>
               <p className="mt-5 text-[15px] text-dim">One day of rain like August 2020 can cost Karachi</p>
               <h1 className="big mt-1 text-[clamp(38px,5.6vh,54px)] text-damage"><Count to={city.totalRs} ms={1800} show={rs} /></h1>
               <p className="mt-2 text-sm text-dim num">Our estimate. Water gets inside {num(city.wetBuildings)} of {num(city.buildings)} buildings. <button onClick={() => openMoney()} className="link">Where does this money come from?</button></p>

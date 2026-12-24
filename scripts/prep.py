@@ -1,4 +1,4 @@
-"""Prepare the data for Rainbill.
+"""Prepare the data for Karachi Rain.
 Run: python scripts/prep.py <raw_dir> <drain_survey_dir> public/data
 raw_dir holds the four Copernicus DEM tiles and building/segment/water/division_area.parquet from Overture (scripts/download.py).
 drain_survey_dir holds the layers of NED University's Karachi Storm Water Drainage Map."""

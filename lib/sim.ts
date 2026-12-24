@@ -1,4 +1,4 @@
-// Rainbill flood model. Same rules as scripts/prep.py (city view):
+// Karachi Rain flood model. Same rules as scripts/prep.py (city view):
 // rain falls on a grid of ground heights, water moves to lower neighbours,
 // drain cells remove water up to their capacity, buildings lose value by peak depth.
 

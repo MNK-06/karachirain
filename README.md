@@ -1,4 +1,4 @@
-# Rainbill
+# Karachi Rain
 
 Pick areas of Karachi, watch a record rain fill their streets, fix each trouble spot, and leave with a costed plan. Built on real map data, all amounts in rupees.
 
