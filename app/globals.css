@@ -1,0 +1,15 @@
+@import "tailwindcss";
+
+:root { color-scheme: dark; }
+html, body { height: 100%; margin: 0; background: #070b14; color: #e8eefc; }
+body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+.glass { background: rgba(10, 16, 30, 0.78); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); border: 1px solid rgba(120, 160, 255, 0.14); box-shadow: 0 10px 40px rgba(0,0,0,0.45); }
+.num { font-variant-numeric: tabular-nums; }
+.pulse { position: relative; }
+.pulse::after { content: ""; position: absolute; inset: -8px; border-radius: 9999px; border: 2px solid rgba(255, 90, 90, 0.7); animation: ring 1.8s ease-out infinite; }
+@keyframes ring { from { transform: scale(0.6); opacity: 1; } to { transform: scale(1.6); opacity: 0; } }
+.maplibregl-ctrl-attrib { background: rgba(10,16,30,0.6) !important; color: #8ea0c4 !important; font-size: 10px; }
+.maplibregl-ctrl-attrib a { color: #a9b8d8 !important; }
+.scroll-thin::-webkit-scrollbar { width: 6px; } .scroll-thin::-webkit-scrollbar-thumb { background: rgba(140,160,210,0.3); border-radius: 3px; }
+@keyframes rise { from { transform: translateY(8px); opacity: 0; } to { transform: none; opacity: 1; } }
+.rise { animation: rise .35s ease-out both; }
