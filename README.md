@@ -1,33 +1,36 @@
-# Barish ka Bill (بارش کا بل)
+# Rainbill
 
-Which nala should Karachi fix first? A flood simulator on real Karachi data that turns a monsoon rain into a rupee damage bill, and shows which drain stretch saves the most money per rupee spent.
+Pick areas of Karachi, watch a record rain fill their streets, fix each trouble spot, and leave with a costed plan. Built on real map data, all amounts in rupees.
 
-## What it shows
-1. **Whole city:** the August 2020 record rain (223.5 mm in a day) run over 15.8 lakh real buildings. Big number on top, worst-hit areas as hotspots.
-2. **Fly into Gujjar Nala (3D):** 34,565 real buildings. Press a rain, watch water spread and the damage counter climb.
-3. **Fix this drain:** clean one 240 m stretch and watch the damage drop, with rupees saved per rupee spent.
-4. **No nala here, build one:** places where water collects and no nala exists.
-5. **Too small / likely choked:** flags on each stretch.
-6. **Claude:** upload a photo of a nala to read how blocked it is (the map updates), and "Brief the Mayor" writes a funding brief in English and Urdu.
+## How it works
+1. **City:** the August 2020 record rain (223.5 mm in a day) over 15.8 lakh real buildings. Switch to "What each place needs" to see which parts need clean drains, a new nala or manholes. Pick any of the 8 detailed areas.
+2. **Area:** the map flies there and it rains. Up to 8 marked spots each say what is wrong, what to do, what it costs and what it saves. Fix one and the water sinks where it stands.
+3. **Your own ideas:** tap a street to see its water and gutter, or place your own manhole or nala.
+4. **AI photo check:** upload a photo of a drain and AI reads how blocked it is. Everything else works without AI.
+5. **Your plan:** costs and savings across every area you picked, ready to print.
 
 ## Run it
 ```
 npm install
-copy .env.local.example .env.local   # then paste your Claude API key inside
-npm run dev
+copy .env.local.example .env.local   # then paste your Claude API key inside (only the photo check needs it)
+npm run build
+npm start
 ```
 Open http://localhost:3000
 
-## Data (all free, public)
-- Ground heights: Copernicus GLO-30 DEM (ESA), from the public AWS bucket
-- Buildings, nalas, area names: Overture Maps (OpenStreetMap, Microsoft building footprints and others), release 2026-12-16
-- Damage by depth: EU JRC global depth-damage curve for Asia (approximate values)
-- Rain: PMD / Aug 2020 record day
+## Data
+- Drain names, widths and depths: Karachi Storm Water Drainage Map, NED University (all rights reserved: get NED's permission before a public launch)
+- Streets, buildings, rivers, area names: Overture Maps, release 2026-12-16
+- Ground heights: Copernicus GLO-30 DEM (ESA)
+- Damage by depth: EU JRC curve for Asia (approximate values)
+- Rain: Pakistan Meteorological Department, August 2020 record day
 - Background map: OpenFreeMap (OpenStreetMap data), no key needed
 
-`scripts/prep.py` rebuilds everything in `public/data/` (needs the DEM tiles and Overture parquet files from `scripts/ov.py`).
-
-The drain ranking the app opens with (`public/data/live/analysis.json`) comes from the same flood model. Run `npm run precompute` after changing the model or the data.
+To rebuild: get the Overture files with `scripts/download.py`, add the four DEM tiles and the NED map layers, run `python scripts/prep.py <raw_dir> <drain_survey_dir> public/data`, then `npm run precompute`. Check the result with `npm run test:model`.
 
 ## Honest limits
-The flood model is simplified (15 m squares, water moves downhill, nalas and side drains remove water up to a capacity). Damage values per m², cleaning costs and how choked the nalas start are assumptions. The rupee values and costs can be changed under Assumptions in the app. Suggested new nala routes are first sketches and need a site survey. Use the ranking, not the exact rupees.
+- Every amount is a model estimate for comparing places and fixes. Survey a site before spending.
+- Street gutters are worked out from the street and the slope of the ground. No public map of them exists.
+- Drains start 85% blocked, a manhole takes in 50 litres a second and must be within 500 m of a drain, and costs and damage per m² are assumptions. Costs and damage can be changed in the app.
+- The model uses 15 m squares and assumes the drain a new nala or manhole joins can carry the extra water.
+- Water is drawn 3 times deeper than modelled. Heights are 7 m where unknown.

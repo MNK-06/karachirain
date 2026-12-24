@@ -1,4 +1,4 @@
-// Barish ka Bill flood model. Same rules as scripts/prep.py (city view):
+// Rainbill flood model. Same rules as scripts/prep.py (city view):
 // rain falls on a grid of ground heights, water moves to lower neighbours,
 // drain cells remove water up to their capacity, buildings lose value by peak depth.
 
@@ -18,7 +18,7 @@ export function damageFraction(d: number): number {
 }
 
 export type Segment = {
-  id: number; name: string; cls: string; lengthKm: number; capMm: number;
+  id: number; name: string; part?: number; cls: string; src?: "osm" | "ned"; w?: number | null; d?: number | null; lengthKm: number; capMm: number;
   cells: number[]; coords: [number, number][];
 };
 export type LiveMeta = { bounds: [number, number, number, number]; w: number; h: number; cellM: number; streetMm?: number; catchM?: number; baseBlockage?: number; segments: Segment[] };

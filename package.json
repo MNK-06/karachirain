@@ -9,7 +9,8 @@
     "prebuild": "npm run copyworker",
     "build": "next build",
     "start": "next start",
-    "precompute": "npx --yes tsx scripts/precompute.ts"
+    "precompute": "node scripts/precompute-all.mjs",
+    "test:model": "npx --yes tsx scripts/test_worker.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.25.0",

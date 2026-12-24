@@ -13,9 +13,8 @@ const SCHEMA = {
     main_material: text("e.g. plastic bags, silt, construction debris, plants"),
     confidence: { type: "string", enum: ["low", "medium", "high"] },
     reason_en: text("One short sentence in English"),
-    reason_ur: text("The same sentence in Urdu script"),
   },
-  required: ["is_drain", "blockage_percent", "main_material", "confidence", "reason_en", "reason_ur"],
+  required: ["is_drain", "blockage_percent", "main_material", "confidence", "reason_en"],
   additionalProperties: false,
 };
 

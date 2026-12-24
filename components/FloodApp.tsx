@@ -2,75 +2,51 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as maplibregl from "maplibre-gl";
 import type { GeoJSONSource, Map as MLMap } from "maplibre-gl";
-import type { LiveMeta, Segment } from "@/lib/sim";
-import { BASE_STYLE } from "@/lib/basemap";
-import { DEFAULTS, RAIN_PRESETS, perRupee, rs, rsCounter } from "@/lib/config";
+import { cellAt, cellLngLat, frame, readBuildings, type AreaMeta, type Buildings, type FixKind, type Option, type Plan, type Spot, type Streets } from "@/lib/area";
+import type { Works } from "@/lib/model";
+import { RAIN_STEPS } from "@/lib/sim";
+import { loadStyle } from "@/lib/basemap";
+import { DEFAULTS, MANHOLE_REACH_M, RAIN_PRESETS, num, rs, rsCounter } from "@/lib/config";
+import { createScene, type Scene } from "@/lib/scene";
+import { FixIcon } from "./FixIcon";
+import { About, Assumptions, PlanSheet, type Costs, type PlanArea } from "./Sheets";
 import Rain from "./Rain";
 
-type CityMeta = {
-  bounds: [number, number, number, number]; totalRs: number; wetBuildings: number; buildings: number; rainMm: number;
-  hotspots: { name: string; lon: number; lat: number; rs: number; wet: number }[]; live: [number, number, number, number];
-};
+type Box = [number, number, number, number];
+type CityArea = { id: string; name: string; bounds: Box; rs: number; wet: number; buildings: number; streetKm: number; drainKm: number };
+type City = { bounds: Box; totalRs: number; wetBuildings: number; buildings: number; rainMm: number; areas: CityArea[]; streets: number; drainKm: number; surveyKm: number };
 type Outcome = { rs: number; wet: number };
-type Rank = { id: number; saved: number; wetAfter?: number };
-type Flag = { id: number; depthBlocked: number; depthClean: number; verdict: "too_small" | "choked" | "ok" };
-type Plant = { cell: number; path: number[]; saved: number; lengthKm: number };
-type Analysis = { valuePerM2: number; base: Outcome; clean: Outcome; ranks: Rank[]; flags: Flag[]; plant: Plant[] };
-type Bill = { title: string; before: Outcome; after: Outcome; cost: number; kind: "fix" | "plant" | "photo"; note?: string; rain: number };
-type PhotoResult = { is_drain: boolean; blockage_percent: number; main_material: string; confidence: string; reason_en: string; reason_ur: string };
-type Mode = "rain" | "fix";
+type Item = { title: string; where: string; cost: number; saved: number; spot?: number };
+/** Everything that happened in one area. It is kept when you move to the next one. */
+type Work = { works: Works; done: Record<number, FixKind>; items: Item[]; rain: number; first: Outcome | null; now: Outcome | null; aug: Outcome | null; firstPeak: Float32Array | null; peak: Float32Array | null };
+type Loaded = { meta: AreaMeta; b: Buildings; streets: Streets; plan: Plan; ground: ArrayBuffer; scene: Scene; worker: Worker; near: Float32Array };
+type StreetHit = { kind: "street"; name: string; cls: string; len: number; fall: number; drain: string; drainM: number; cells: number[] };
+type Hit = StreetHit | { kind: "drain"; id: number };
+type PhotoResult = { is_drain: boolean; blockage_percent: number; main_material: string; confidence: string; reason_en: string };
+type Tool = "manhole" | "nala" | null;
 
 // The bundler moves maplibre, so tell it where its worker file is (copied to /public by "npm run copyworker").
 maplibregl.setWorkerUrl("/maplibre-gl-worker.mjs");
 
-const LIVE_LAYERS = ["water", "segs-glow", "segs", "bld", "plant"];
-const CITY_VIEW = { center: [67.09, 24.925] as [number, number], zoom: 10.7, pitch: 30, bearing: 0, padding: { left: 440, right: 200, top: 40, bottom: 0 } };
-const LIVE_PAD = { left: 360, right: 0, top: 130, bottom: 60 };
-const NALA_COLOR: any = (base: number) => ["interpolate", ["linear"], ["coalesce", ["feature-state", "b"], base], 0, "#62dfa0", 0.5, "#ffb84d", 0.85, "#ff4d6d"];
-const SOURCES = [
-  ["Ground heights: Copernicus GLO-30 DEM (ESA, on AWS Open Data)", "https://registry.opendata.aws/copernicus-dem/"],
-  ["Buildings and nalas: Overture Maps (OpenStreetMap, Microsoft and others)", "https://docs.overturemaps.org/getting-data/"],
-  ["Aug 2020 rain record (223.5 mm in a day) and impacts", "https://en.wikipedia.org/wiki/2020_Karachi_floods"],
-  ["PMD Monsoon 2020 rainfall report", "https://cdpc.pmd.gov.pk/Monsoon%202020%20Rainfall%20Report.pdf"],
-  ["IBA survey of the 2020 monsoon (knee-deep water, worst areas)", "https://economics.iba.edu.pk/files/priliminary-survey-on-monsoon-rain.pdf"],
-  ["Damage by water depth: EU JRC global depth-damage functions", "https://publications.jrc.ec.europa.eu/repository/handle/JRC105688"],
-  ["Nala costs: Orangi Rs 15 bn, Gujjar Rs 14.85 bn (Dawn, 2022)", "https://www.dawn.com/news/1698537"],
-  ["2020 emergency nala cleaning under the World Bank SWEEP project (Dawn)", "https://dawn.com/news/1568038/pre-drone-survey-of-38-storm-water-drains-in-city-conducted-under-wb-project-meeting-told"],
-] as const;
+const AUG = 223.5; // the plan is always for this rain; the smaller one is only to look at
+const CITY_PAD = { left: 470, right: 60, top: 40, bottom: 40 };
+const AREA_PAD = { left: 330, right: 350, top: 170, bottom: 30 };
+const NEED = { clean: "Clean the drains", nala: "Build a nala", manhole: "Add manholes" } as const;
+const NEED_COLOR: any = ["match", ["get", "need"], "clean", "#0a9ab4", "build", "#7b52d6", "#e08a00"];
+const CLASS_NAME: Record<string, string> = { motorway: "Motorway", trunk: "Main road", primary: "Main road", secondary: "Main road", tertiary: "Road", residential: "Street", unclassified: "Street", living_street: "Street", service: "Lane", pedestrian: "Lane" };
+const wait = (ms: number) => new Promise(r => setTimeout(r, ms));
 
-/** Counts smoothly from the shown value to the target. */
 function useAnimatedNumber(target: number, ms: number) {
-  const [v, setV] = useState(0);
-  const shown = useRef(0);
+  const [v, setV] = useState(target); const shown = useRef(target);
   useEffect(() => {
     const from = shown.current, t0 = performance.now(); let raf = 0;
-    const tick = (t: number) => {
-      const k = Math.min(1, Math.max(0, (t - t0) / ms)); const e = 1 - Math.pow(1 - k, 3);
-      shown.current = from + (target - from) * e; setV(shown.current);
-      if (k < 1) raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    const tick = (t: number) => { const k = Math.min(1, Math.max(0, (t - t0) / ms)); shown.current = from + (target - from) * (1 - Math.pow(1 - k, 3)); setV(shown.current); if (k < 1) raf = requestAnimationFrame(tick); };
+    raf = requestAnimationFrame(tick); return () => cancelAnimationFrame(raf);
   }, [target, ms]);
   return v;
 }
-
-/** Claude answers in light markdown; show headings, bullets and Urdu lines properly. */
-function BriefText({ text }: { text: string }) {
-  return (
-    <div className="mt-5 text-[15px] leading-relaxed">
-      {text.replace(/\*\*/g, "").split("\n").map((raw, i) => {
-        const line = raw.trim(); if (!line || /^-{3,}$/.test(line)) return null;
-        const urdu = /[\u0600-\u06FF]/.test(line);
-        const cls = urdu ? "urdu" : ""; const dir = urdu ? "rtl" : "ltr";
-        const h = line.match(/^#+\s*(.*)/); if (h) return <h3 key={i} dir={dir} className={`mt-5 mb-1 text-lg font-bold ${cls}`}>{h[1]}</h3>;
-        const b = line.match(/^[-*•]\s+(.*)/);
-        if (b) return <div key={i} dir={dir} className={`mt-1.5 flex gap-2.5 ${cls}`}><span className="text-water">•</span><span>{b[1]}</span></div>;
-        return <p key={i} dir={dir} className={`mt-2.5 ${cls}`}>{line}</p>;
-      })}
-    </div>
-  );
-}
+/** A number that counts to its target. On its own, so only this text redraws while it runs. */
+const Count = ({ to, ms, show }: { to: number; ms: number; show: (n: number) => string }) => <>{show(useAnimatedNumber(to, ms))}</>;
 
 /** Phone photos are huge, so send a smaller JPEG. */
 async function shrink(file: File): Promise<Blob> {
@@ -82,673 +58,473 @@ async function shrink(file: File): Promise<Blob> {
   } catch { return file; }
 }
 
+const optionCost = (o: Option, meta: AreaMeta, c: Costs) => o.kind === "clean" ? o.clean!.reduce((a, i) => a + meta.segments[i].lengthKm, 0) * c.clean : o.kind === "nala" ? o.km! * c.build : o.manholes!.length * c.manhole;
+/** The part of a fix that is still to do. Neighbouring spots can share a drain, and nobody should pay to clean it twice. */
+const todo = (o: Option, w: Works): Option => ({ ...o, clean: o.clean?.filter(i => w.blockage[i] > 0), manholes: o.manholes?.filter(c => !w.manholes.includes(c)) });
+const optionText = (o: Option, meta: AreaMeta) => o.kind === "clean" ? !o.clean!.length ? "Drain already clean" : `Clean ${num(o.clean!.reduce((a, i) => a + meta.segments[i].lengthKm, 0) * 1000)} m of drain` : o.kind === "nala" ? `Build a ${num(o.km! * 1000)} m nala` : `Add ${o.manholes!.length} manholes`;
+const add = (w: Works, o: Option): Works => ({ blockage: w.blockage.map((x, i) => o.clean?.includes(i) ? 0 : x), nalas: o.path ? [...w.nalas, o.path] : w.nalas, manholes: o.manholes ? [...w.manholes, ...o.manholes.filter(c => !w.manholes.includes(c))] : w.manholes });
+const spotName = (s: Spot) => s.name || `Spot ${s.id + 1}`;
+function why(s: Spot, o: Option) {
+  if (o.kind === "clean") return "The drain here is blocked, so rain cannot leave.";
+  if (o.kind === "nala") return s.drainM > 100 ? `The nearest drain is ${num(s.drainM)} m away, so rain has nowhere to go.` : "The drain here is too small for this much rain.";
+  return s.drainM > 100 ? `Water sits on the streets, ${num(s.drainM)} m from the nearest drain.` : "Water sits on the streets and cannot get down into the drain.";
+}
+
 export default function FloodApp() {
-  const mapDiv = useRef<HTMLDivElement>(null);
-  const map = useRef<MLMap | null>(null);
-  const simWorker = useRef<Worker | null>(null);
-  const rankWorker = useRef<Worker | null>(null);
-  const canvas = useRef<HTMLCanvasElement | null>(null);
-  const live = useRef<{ meta: LiveMeta; ground: ArrayBuffer; bCell: Int32Array; bArea: Float32Array; nB: number; lastBucket: Uint8Array; dry: number[] } | null>(null);
-  const liveLoad = useRef<Promise<void> | null>(null);
-  const markers = useRef<maplibregl.Marker[]>([]);
-  const plantMarkers = useRef<maplibregl.Marker[]>([]);
-  const runId = useRef(0);
-  const onFrame = useRef<(msg: any) => void>(() => {});
-  const lastPeak = useRef<Float32Array | null>(null);
-  const segClick = useRef<(id: number) => void>(() => {});
+  const mapDiv = useRef<HTMLDivElement>(null); const map = useRef<MLMap | null>(null);
+  const live = useRef<Loaded | null>(null); const files = useRef(new Map<string, Promise<any>>());
+  const spotMarks = useRef<maplibregl.Marker[]>([]); const cityMarks = useRef<maplibregl.Marker[]>([]);
+  const job = useRef(0); const onMsg = useRef<(m: any) => void>(() => {}); const visit = useRef(0);
 
-  const [city, setCity] = useState<CityMeta | null>(null);
-  const [stage, setStage] = useState<"city" | "live">("city");
+  const [city, setCity] = useState<City | null>(null);
+  const [error, setError] = useState("");
+  const [picked, setPicked] = useState<string[]>([]);
+  const [layer, setLayer] = useState<"flood" | "needs">("flood");
+  const [need, setNeed] = useState<{ name: string; need: "clean" | "build" | "manhole"; rs: number; clean: number; wet: number } | null>(null);
+  const [current, setCurrent] = useState<string | null>(null); // the area on screen, or null for the whole city
   const [ready, setReady] = useState(false);
-  const [loadError, setLoadError] = useState("");
-  const [rain, setRain] = useState(223.5);
-  const [running, setRunning] = useState(false);
-  const [mode, setMode] = useState<Mode>("rain");
+  const [work, setWork] = useState<Record<string, Work>>({}); const workRef = useRef(work); workRef.current = work;
+  const [phase, setPhase] = useState<"idle" | "rain" | "fix">("idle");
   const [step, setStep] = useState(0);
-  const [now, setNow] = useState<Outcome>({ rs: 0, wet: 0 });
-  const [last, setLast] = useState<{ rain: number; out: Outcome } | null>(null);
-  const [blockage, setBlockage] = useState<number[]>([]);
-  const [planted, setPlanted] = useState<number[][]>([]);
-  const [rawAnalysis, setRawAnalysis] = useState<Analysis | null>(null);
-  const [stale, setStale] = useState(false); // drains changed since the ranking was made
-  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
-  const [selected, setSelected] = useState<number | null>(null);
-  const [showAll, setShowAll] = useState(false);
-  const [bill, setBill] = useState<Bill | null>(null);
+  const [counter, setCounter] = useState<Outcome>({ rs: 0, wet: 0 });
+  const [spot, setSpot] = useState<number | null>(null);
+  const [choice, setChoice] = useState<FixKind | null>(null);
+  const [tool, setTool] = useState<Tool>(null);
+  const [hit, setHit] = useState<Hit | null>(null);
+  const [flash, setFlash] = useState<number | null>(null); // money saved by the last fix
   const [photo, setPhoto] = useState<{ url: string; busy: boolean; result?: PhotoResult; error?: string } | null>(null);
-  const [brief, setBrief] = useState<{ busy: boolean; text?: string; error?: string } | null>(null);
-  const [showSources, setShowSources] = useState(false);
-  const [draft, setDraft] = useState<{ value: number; clean: number; build: number } | null>(null);
-  const [valuePerM2, setValuePerM2] = useState(DEFAULTS.valuePerM2);
-  const [cleanCostPerKm, setCleanCostPerKm] = useState(DEFAULTS.cleanCostPerKm);
-  const [newDrainCostPerKm, setNewDrainCostPerKm] = useState(DEFAULTS.newDrainCostPerKm);
+  const [sheet, setSheet] = useState<"about" | "assume" | "plan" | null>(null);
+  const [note, setNote] = useState("");
+  const [value, setValue] = useState(DEFAULTS.valuePerM2);
+  const [costs, setCosts] = useState<Costs>({ clean: DEFAULTS.cleanCostPerKm, build: DEFAULTS.newDrainCostPerKm, manhole: DEFAULTS.manholeCost });
 
-  const segments = live.current?.meta.segments ?? [];
-  const shownDmg = useAnimatedNumber(now.rs, bill ? 1800 : 250);
-  const cityRs = city ? city.totalRs * valuePerM2 / DEFAULTS.valuePerM2 : 0;
-  const shownCity = useAnimatedNumber(cityRs, 2400);
-  const cinema = running && mode === "rain";
-
-  // Damage is proportional to the value per m2, so the ranking can be rescaled without rerunning the model.
-  const analysis = useMemo(() => {
-    if (!rawAnalysis) return null;
-    const k = valuePerM2 / rawAnalysis.valuePerM2;
-    return {
-      ...rawAnalysis,
-      base: { ...rawAnalysis.base, rs: rawAnalysis.base.rs * k }, clean: { ...rawAnalysis.clean, rs: rawAnalysis.clean.rs * k },
-      ranks: rawAnalysis.ranks.map(r => ({ ...r, saved: r.saved * k })), plant: rawAnalysis.plant.map(p => ({ ...p, saved: p.saved * k })),
-    };
-  }, [rawAnalysis, valuePerM2]);
+  const k = value / DEFAULTS.valuePerM2; // damage is proportional to the value per m²
+  const area = city?.areas.find(a => a.id === current) ?? null;
+  const w = current ? work[current] : undefined;
+  const L = ready ? live.current : null;
+  const spots = L?.plan.spots ?? [];
+  const left = spots.filter(s => !w?.done[s.id]);
+  const sel = spot !== null ? spots[spot] : null;
+  const busy = phase !== "idle";
+  const raining = phase === "rain" && step < RAIN_STEPS;
+  const touring = picked.length > 0 ? picked : current ? [current] : [];
+  const nextArea = touring.find(id => id !== current && !work[id]?.aug);
+  const setW = (id: string, f: (x: Work) => Work) => setWork(all => ({ ...all, [id]: f(all[id]) }));
 
   // ---------- map ----------
   useEffect(() => {
-    if (!mapDiv.current || map.current) return;
-    const m = new maplibregl.Map({
-      container: mapDiv.current, style: BASE_STYLE, ...CITY_VIEW, zoom: 9.7, pitch: 0, maxPitch: 75,
-      attributionControl: { compact: true, customAttribution: "Overture Maps, Copernicus DEM (ESA)" },
-    });
-    m.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), "bottom-right");
-    map.current = m;
-    m.once("style.load", async () => {
-      const cm: CityMeta = await (await fetch("/data/city/meta.json")).json();
-      if (map.current !== m) return;
-      const [x0, y0, x1, y1] = cm.bounds;
-      m.addSource("cityflood", { type: "image", url: "/data/city/flood.png", coordinates: [[x0, y1], [x1, y1], [x1, y0], [x0, y0]] });
-      m.addLayer({ id: "cityflood", type: "raster", source: "cityflood", paint: { "raster-opacity": 0, "raster-opacity-transition": { duration: 1800, delay: 0 }, "raster-fade-duration": 0, "raster-resampling": "linear" } }, "places");
-      m.addSource("citydrains", { type: "geojson", data: "/data/city/drains.geojson" });
-      m.addLayer({ id: "citydrains", type: "line", source: "citydrains", paint: { "line-color": "#a7dcf5", "line-opacity": 0.4, "line-width": ["interpolate", ["linear"], ["zoom"], 10, 0.5, 14, 2] } }, "places");
-      const [lx0, ly0, lx1, ly1] = cm.live;
-      m.addSource("livebox", { type: "geojson", data: { type: "Feature", properties: {}, geometry: { type: "Polygon", coordinates: [[[lx0, ly0], [lx1, ly0], [lx1, ly1], [lx0, ly1], [lx0, ly0]]] } } });
-      m.addLayer({ id: "livebox", type: "line", source: "livebox", paint: { "line-color": "#eef3f4", "line-width": 1.5 } });
-      setCity(cm);
-      m.easeTo({ ...CITY_VIEW, duration: 3200, essential: true });
-      setTimeout(() => map.current === m && m.setPaintProperty("cityflood", "raster-opacity", 0.95), 300);
-      setTimeout(() => map.current === m && prepareLive(cm).catch(() => {}), 1500); // have 3D ready before anyone asks
-    });
-    return () => {
-      m.remove(); map.current = null; live.current = null; liveLoad.current = null;
-      simWorker.current?.terminate(); rankWorker.current?.terminate(); simWorker.current = rankWorker.current = null;
-    };
+    if (!mapDiv.current || map.current) return; let dead = false;
+    (async () => {
+      const [style, cm] = await Promise.all([loadStyle(), fetch("/data/city/meta.json").then(r => r.json() as Promise<City>)]); if (dead) return;
+      const m = new maplibregl.Map({ container: mapDiv.current!, style, center: [67.08, 24.92], zoom: 9.8, maxPitch: 75, canvasContextAttributes: { antialias: true }, attributionControl: { compact: true, customAttribution: "Overture Maps, Copernicus DEM (ESA), NED University" } });
+      map.current = m; (window as any).__map = m; m.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), "bottom-right");
+      m.once("style.load", () => {
+        m.setSky({ "sky-color": "#8cc8ee", "horizon-color": "#e3f1f8", "fog-color": "#e3eef4", "sky-horizon-blend": 0.8, "horizon-fog-blend": 0.6, "fog-ground-blend": 0.8 });
+        const label = m.getStyle().layers.find(l => l.type === "symbol")?.id; const [x0, y0, x1, y1] = cm.bounds;
+        m.addSource("flood", { type: "image", url: "/data/city/flood.png", coordinates: [[x0, y1], [x1, y1], [x1, y0], [x0, y0]] });
+        m.addLayer({ id: "flood", type: "raster", source: "flood", paint: { "raster-opacity": 0, "raster-opacity-transition": { duration: 900, delay: 0 }, "raster-fade-duration": 0 } }, label);
+        m.addSource("needs", { type: "geojson", data: "/data/city/needs.geojson" });
+        m.addLayer({ id: "needs", type: "fill", source: "needs", layout: { visibility: "none" }, paint: { "fill-color": NEED_COLOR, "fill-opacity": ["interpolate", ["linear"], ["get", "rs"], 2e7, 0.35, 3e8, 0.75] } }, label);
+        m.addLayer({ id: "needs-line", type: "line", source: "needs", layout: { visibility: "none" }, paint: { "line-color": "#fff", "line-width": 1 } }, label);
+        m.addSource("drains", { type: "geojson", data: "/data/city/drains.geojson" });
+        m.addLayer({ id: "drains", type: "line", source: "drains", paint: { "line-color": "#0b4fa8", "line-width": ["interpolate", ["linear"], ["zoom"], 10, 1, 14, 3], "line-opacity": 0.75 } }, label);
+        m.addSource("boxes", { type: "geojson", promoteId: "id", data: { type: "FeatureCollection", features: cm.areas.map(a => ({ type: "Feature", properties: { id: a.id }, geometry: { type: "Polygon", coordinates: [ringOf(a.bounds)] } })) } });
+        const on: any = ["boolean", ["feature-state", "on"], false];
+        m.addLayer({ id: "boxes", type: "fill", source: "boxes", paint: { "fill-color": "#0f6fe0", "fill-opacity": ["case", on, 0.2, 0.05] } }, label);
+        m.addLayer({ id: "boxes-line", type: "line", source: "boxes", paint: { "line-color": ["case", on, "#0f6fe0", "#14304d"], "line-width": ["case", on, 4, 1.6] } });
+        m.on("click", "needs", e => { const p = e.features?.[0]?.properties; if (p && m.queryRenderedFeatures(e.point, { layers: ["boxes"] }).length === 0) setNeed(p as any); });
+        m.on("click", "boxes", e => toggleRef.current(String(e.features![0].properties!.id)));
+        for (const l of ["boxes", "needs"]) { m.on("mouseenter", l, () => { m.getCanvas().style.cursor = "pointer"; }); m.on("mouseleave", l, () => { m.getCanvas().style.cursor = ""; }); }
+        m.on("click", e => tapRef.current(e.lngLat));
+        setCity(cm); cityView(m, cm, 2200); setTimeout(() => map.current === m && m.setPaintProperty("flood", "raster-opacity", 0.9), 300);
+      });
+    })().catch(() => !dead && setError("The map did not load. Check the internet connection, then refresh the page."));
+    return () => { dead = true; live.current?.worker.terminate(); live.current = null; map.current?.remove(); map.current = null; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const cityView = (m: MLMap, c: City, ms: number) => {
+    const xs = c.areas.flatMap(a => [a.bounds[0], a.bounds[2]]), ys = c.areas.flatMap(a => [a.bounds[1], a.bounds[3]]);
+    m.fitBounds([[Math.min(...xs) - .012, Math.min(...ys) - .012], [Math.max(...xs) + .012, Math.max(...ys) + .012]], { padding: CITY_PAD, pitch: 0, bearing: 0, duration: ms, essential: true });
+  };
+  const toggle = (id: string) => { if (current) return; setNeed(null); setPicked(p => p.includes(id) ? p.filter(x => x !== id) : [...p, id]); };
+  const toggleRef = useRef(toggle); toggleRef.current = toggle;
+
+  useEffect(() => { const m = map.current; if (!m || !city) return; city.areas.forEach(a => m.setFeatureState({ source: "boxes", id: a.id }, { on: picked.includes(a.id) })); }, [picked, city]);
+
+  // numbers on the city map
   useEffect(() => {
-    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") closeModals(); };
-    addEventListener("keydown", esc); return () => removeEventListener("keydown", esc);
-  });
+    const m = map.current; if (!m || !city || current) return;
+    cityMarks.current = city.areas.map((a, i) => {
+      const el = document.createElement("button"); el.className = `area-pin${picked.includes(a.id) ? " on" : ""}`; el.setAttribute("aria-label", a.name); el.setAttribute("aria-pressed", String(picked.includes(a.id)));
+      const s = document.createElement("span"); s.textContent = picked.includes(a.id) ? "✓" : String(i + 1); el.append(s); el.onclick = e => { e.stopPropagation(); toggleRef.current(a.id); };
+      return new maplibregl.Marker({ element: el }).setLngLat([(a.bounds[0] + a.bounds[2]) / 2, (a.bounds[1] + a.bounds[3]) / 2]).addTo(m);
+    });
+    return () => cityMarks.current.forEach(x => x.remove());
+  }, [city, current, picked]);
 
-  // hotspot markers in city view
+  // what is drawn under the city view
   useEffect(() => {
-    const m = map.current; if (!m || !city) return;
-    markers.current.forEach(mk => mk.remove()); markers.current = [];
-    if (stage !== "city") return;
-    city.hotspots.slice(0, 8).forEach((h, i) => {
-      const el = document.createElement("button");
-      el.className = "hot"; el.title = h.name; el.setAttribute("aria-label", h.name);
-      const dot = document.createElement("span"); dot.textContent = String(i + 1); el.append(dot);
-      el.onclick = () => focusHotspot(h);
-      markers.current.push(new maplibregl.Marker({ element: el }).setLngLat([h.lon, h.lat]).addTo(m));
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [city, stage]);
+    const m = map.current; if (!m || !city) return; const inCity = !current;
+    const vis = (id: string, on: boolean) => m.setLayoutProperty(id, "visibility", on ? "visible" : "none");
+    vis("flood", inCity && layer === "flood"); vis("needs", inCity && layer === "needs"); vis("needs-line", inCity && layer === "needs"); vis("boxes", inCity); vis("boxes-line", inCity); vis("drains", inCity); for (const l of m.getStyle().layers) if (l.id.startsWith("highway-name") || l.id.startsWith("poi")) vis(l.id, inCity);
+  }, [city, current, layer]);
 
-  const inLive = (lon: number, lat: number) => !!city && lon >= city.live[0] - 0.01 && lon <= city.live[2] + 0.01 && lat >= city.live[1] - 0.01 && lat <= city.live[3] + 0.01;
-  const focusHotspot = (h: CityMeta["hotspots"][number]) => {
-    if (inLive(h.lon, h.lat)) { enterLive(); return; }
-    map.current?.flyTo({ center: [h.lon, h.lat], zoom: 13.5, pitch: 40, duration: 1800, essential: true });
-  };
-
-  // ---------- painting ----------
-  const paintWater = (water: Float32Array) => {
-    const c = canvas.current; const L = live.current; if (!c || !L) return;
-    const ctx = c.getContext("2d")!; const { w, h } = L.meta;
-    const img = ctx.createImageData(w, h); const d = img.data;
-    for (let i = 0; i < w * h; i++) {
-      const v = water[i]; const o = i * 4;
-      if (v < 0.03) continue;
-      const t = Math.min(1, v / 1.2);
-      d[o] = 40 + 70 * t; d[o + 1] = 130 + 85 * t; d[o + 2] = 215 + 40 * t; d[o + 3] = Math.min(245, 90 + 230 * Math.sqrt(t));
+  // ---------- opening an area ----------
+  const loadFiles = (id: string) => {
+    let p = files.current.get(id);
+    if (!p) {
+      const get = async (f: string) => { const r = await fetch(`/data/areas/${id}/${f}`); if (!r.ok) throw new Error(f); return r; };
+      p = Promise.all([get("meta.json").then(r => r.json()), get("ground.bin").then(r => r.arrayBuffer()), get("buildings.bin").then(r => r.arrayBuffer()), get("streets.json").then(r => r.json()), get("plan.json").then(r => r.json())]);
+      p.catch(() => files.current.delete(id)); files.current.set(id, p);
     }
-    ctx.putImageData(img, 0, 0);
+    return p;
   };
+  useEffect(() => { if (picked[0] && !current) loadFiles(picked[0]).catch(() => {}); }, [picked, current]); // have the first one ready
 
-  const paintBuildings = (hmax: Float32Array) => {
-    const m = map.current; const L = live.current; if (!m || !L || !m.getSource("bld")) return;
-    for (let j = 0; j < L.nB; j++) {
-      const v = hmax[L.bCell[j]];
-      const b = v < 0.05 ? 0 : Math.min(40, 1 + Math.floor(v / 0.05));
-      if (b !== L.lastBucket[j]) { L.lastBucket[j] = b; m.setFeatureState({ source: "bld", id: j }, { d: b * 0.05 }); }
-    }
+  const closeArea = () => { const o = live.current, m = map.current; job.current++; o?.worker.terminate(); if (o && m?.getLayer("scene")) m.removeLayer("scene"); if (m?.getLayer("names")) { m.removeLayer("names"); m.removeSource("names"); } live.current = null; setReady(false); setPhase("idle"); setSpot(null); setHit(null); setTool(null); setPhoto(null); setFlash(null); };
+
+  const areaView = (b: Box) => ({ center: [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2] as [number, number], zoom: 14.7, pitch: 58, bearing: -24, padding: AREA_PAD });
+
+  const openArea = async (id: string) => {
+    const m = map.current, a = city?.areas.find(x => x.id === id); if (!m || !a) return;
+    const v = ++visit.current; closeArea(); setCurrent(id); setNeed(null); setSheet(null); setError("");
+    const before = workRef.current[id]; setCounter(before?.now ?? { rs: 0, wet: 0 });
+    const fly = new Promise<void>(res => { m.once("moveend", () => res()); setTimeout(res, 4500); }); m.flyTo({ ...areaView(a.bounds), duration: 3400, essential: true });
+    try {
+      const [meta, ground, bin, streets, plan] = await loadFiles(id); if (v !== visit.current) return;
+      const b = readBuildings(bin), scene = createScene(m, meta, b, streets); m.addLayer(scene.layer, m.getStyle().layers.find(l => l.type === "symbol")?.id); addNames(m, meta, streets);
+      const worker = new Worker(new URL("../lib/flood.worker.ts", import.meta.url)); const g = ground.slice(0);
+      const ok = new Promise<void>((res, rej) => { worker.onmessage = e => e.data.type === "ready" ? res() : onMsg.current(e.data); worker.onerror = () => rej(new Error("worker")); });
+      worker.postMessage({ type: "init", ground: g, meta, bCell: b.cell, bArea: b.area, valuePerM2: value }, [g]);
+      live.current = { meta, b, streets, plan, ground, scene, worker, near: new Float32Array(0) };
+      const start: Work = before ?? { works: { blockage: meta.segments.map(() => DEFAULTS.baseBlockage), nalas: [], manholes: [] }, done: {}, items: [], rain: 223.5, first: null, now: null, aug: null, firstPeak: null, peak: null };
+      if (!before) setWork(all => ({ ...all, [id]: start }));
+      scene.blockage(start.works.blockage); scene.nalas(start.works.nalas, false); scene.manholes(start.works.manholes); if (start.peak) { scene.water(start.peak, 1); scene.saved(start.firstPeak, start.peak); }
+      scene.show(true); await ok; if (v !== visit.current) return; setReady(true);
+      await fly; if (v !== visit.current) return;
+      if (!before?.now) { await wait(500); if (v === visit.current) playRain(id, start, 223.5); }
+    } catch { if (v === visit.current) setError("This area did not load. Go back to the city and try again."); }
   };
+  const backToCity = () => { visit.current++; closeArea(); setCurrent(null); setError(""); if (map.current && city) cityView(map.current, city, 2400); };
 
-  const clearDry = () => {
-    const m = map.current; const L = live.current; if (!m || !L) return;
-    L.dry.forEach(j => m.setFeatureState({ source: "bld", id: j }, { g: false })); L.dry = [];
-  };
-  /** Light up buildings that had water inside before the fix and stay dry after it. */
-  const paintDry = (before: Float32Array, after: Float32Array) => {
-    const m = map.current; const L = live.current; if (!m || !L) return;
-    for (let j = 0; j < L.nB; j++) if (before[L.bCell[j]] > 0.05 && after[L.bCell[j]] <= 0.05) { L.dry.push(j); m.setFeatureState({ source: "bld", id: j }, { g: true }); }
-  };
-
-  // ---------- live area ----------
-  const cellLngLat = (i: number): [number, number] => {
-    const L = live.current!; const [x0, y0, x1, y1] = L.meta.bounds; const { w, h } = L.meta;
-    return [x0 + ((i % w) + 0.5) * (x1 - x0) / w, y1 - (Math.floor(i / w) + 0.5) * (y1 - y0) / h];
-  };
-
-  const newWorker = (onMsg: (m: any) => void) => {
-    const L = live.current!; const g = L.ground.slice(0);
-    const w = new Worker(new URL("../lib/flood.worker.ts", import.meta.url));
-    w.onmessage = e => onMsg(e.data);
-    w.postMessage({ type: "init", ground: g, meta: L.meta, bCell: L.bCell, bArea: L.bArea, valuePerM2, baseBlockage: DEFAULTS.baseBlockage }, [g]);
-    return w;
-  };
-
-  /** Rank every stretch again in its own worker, so the rain never has to wait for it. */
-  const rerank = (bl: number[], pl: number[][]) => {
-    rankWorker.current?.terminate();
-    setProgress({ done: 0, total: live.current!.meta.segments.length });
-    const value = valuePerM2;
-    const w = newWorker(msg => {
-      if (msg.type === "progress") setProgress({ done: msg.done, total: msg.total });
-      if (msg.type === "analysis") {
-        // keep the same new-nala spots, so ones already built stay marked as built
-        setRawAnalysis(prev => ({ ...msg, valuePerM2: value, plant: prev ? prev.plant.map(p => ({ ...p, saved: p.saved * value / prev.valuePerM2 })) : msg.plant }));
-        setProgress(null); setStale(false); w.terminate(); rankWorker.current = null;
-      }
-    });
-    rankWorker.current = w;
-    w.postMessage({ type: "analyze", rain: 223.5, blockage: bl, planted: pl });
-  };
-
-  const prepareLive = (cm: CityMeta) => {
-    if (liveLoad.current) return liveLoad.current;
-    const m = map.current!;
-    const job = (async () => {
-      const get = async (u: string) => { const r = await fetch(u); if (!r.ok) throw new Error(u); return r; };
-      const [meta, ground, bj, saved] = await Promise.all([
-        get("/data/live/meta.json").then(r => r.json() as Promise<LiveMeta>),
-        get("/data/live/ground.bin").then(r => r.arrayBuffer()),
-        get("/data/live/buildings.geojson").then(r => r.json()),
-        get("/data/live/analysis.json").then(r => r.json() as Promise<Analysis>).catch(() => null),
-      ]);
-      if (map.current !== m) return;
-      const nB = bj.features.length;
-      const bCell = new Int32Array(nB), bArea = new Float32Array(nB);
-      bj.features.forEach((f: any, j: number) => { bCell[j] = f.properties.c; bArea[j] = f.properties.a; });
-      live.current = { meta, ground, bCell, bArea, nB, lastBucket: new Uint8Array(nB), dry: [] };
-      const base = meta.baseBlockage ?? DEFAULTS.baseBlockage;
-      const bl = meta.segments.map(() => base); setBlockage(bl);
-      const c = document.createElement("canvas"); c.width = meta.w; c.height = meta.h; canvas.current = c;
-      const [bx0, by0, bx1, by1] = meta.bounds; const hidden = { visibility: "none" as const };
-      m.addSource("water", { type: "canvas", canvas: c, animate: true, coordinates: [[bx0, by1], [bx1, by1], [bx1, by0], [bx0, by0]] } as any);
-      m.addLayer({ id: "water", type: "raster", source: "water", layout: hidden, paint: { "raster-opacity": 0.95, "raster-resampling": "linear", "raster-fade-duration": 0 } }, "places");
-      m.addSource("segs", { type: "geojson", promoteId: "id", data: { type: "FeatureCollection", features: meta.segments.map(s => ({ type: "Feature", properties: { id: s.id, name: s.name }, geometry: { type: "LineString", coordinates: s.coords } })) } });
-      m.addLayer({ id: "segs-glow", type: "line", source: "segs", layout: { "line-cap": "round", ...hidden }, paint: { "line-color": NALA_COLOR(base), "line-width": ["case", ["boolean", ["feature-state", "sel"], false], 28, 16], "line-blur": 9, "line-opacity": 0.5 } }, "places");
-      m.addLayer({ id: "segs", type: "line", source: "segs", layout: { "line-cap": "round", ...hidden }, paint: { "line-color": NALA_COLOR(base), "line-width": ["case", ["boolean", ["feature-state", "sel"], false], 9, 5] } }, "places");
-      m.addSource("bld", { type: "geojson", data: bj });
-      m.addLayer({
-        id: "bld", type: "fill-extrusion", source: "bld", layout: hidden,
-        paint: {
-          "fill-extrusion-height": ["get", "h"], "fill-extrusion-base": 0, "fill-extrusion-opacity": 0.93,
-          "fill-extrusion-color": ["case", ["boolean", ["feature-state", "g"], false], "#62dfa0",
-            ["interpolate", ["linear"], ["coalesce", ["feature-state", "d"], 0], 0, "#3a474e", 0.06, "#ffd08a", 0.4, "#ff9a5c", 0.8, "#f4533a", 1.6, "#a3182b"]] as any,
-        },
-      }, "places");
-      m.addSource("plant", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
-      m.addLayer({ id: "plant", type: "line", source: "plant", layout: { "line-cap": "round", ...hidden }, paint: { "line-color": ["case", ["==", ["get", "built"], 1], "#62dfa0", "#eef3f4"], "line-width": 4, "line-dasharray": [1.2, 1.6] } }, "places");
-      ["segs", "segs-glow"].forEach(l => {
-        m.on("click", l, e => { const f = e.features?.[0]; if (f) segClick.current(Number(f.properties!.id)); });
-        m.on("mouseenter", l, () => { m.getCanvas().style.cursor = "pointer"; }); m.on("mouseleave", l, () => { m.getCanvas().style.cursor = ""; });
-      });
-      meta.segments.forEach(s => m.setFeatureState({ source: "segs", id: s.id }, { b: base }));
-      simWorker.current = newWorker(msg => { if (msg.type === "ready") setReady(true); else if (msg.type === "frame") onFrame.current(msg); });
-      if (saved) setRawAnalysis(saved); else rerank(bl, []);
-    })();
-    liveLoad.current = job;
-    job.catch(() => { liveLoad.current = null; });
-    return job;
-  };
-
-  const showLive = (on: boolean) => LIVE_LAYERS.forEach(l => map.current?.getLayer(l) && map.current.setLayoutProperty(l, "visibility", on ? "visible" : "none"));
-  const liveView = (c: CityMeta) => ({ center: [(c.live[0] + c.live[2]) / 2 + 0.001, (c.live[1] + c.live[3]) / 2 - 0.001] as [number, number], zoom: 14.7, pitch: 58, bearing: -28, padding: LIVE_PAD });
-
-  const enterLive = async () => {
-    const m = map.current; if (!m || !city) return;
-    setStage("live"); setLoadError("");
-    m.setPaintProperty("cityflood", "raster-opacity", 0); m.setPaintProperty("livebox", "line-opacity", 0); m.setPaintProperty("citydrains", "line-opacity", 0.15);
-    m.flyTo({ ...liveView(city), duration: 3600, essential: true });
-    try { await prepareLive(city); showLive(true); } catch { setLoadError("The 3D data did not load. Go back to the whole city and try again."); }
-  };
-
-  const cancelRun = () => { runId.current++; simWorker.current?.postMessage({ type: "stop" }); setRunning(false); setStep(0); };
-
-  const backToCity = () => {
-    const m = map.current; if (!m) return;
-    if (running) { cancelRun(); setLast(null); setNow({ rs: 0, wet: 0 }); }
-    showLive(false);
-    m.setPaintProperty("cityflood", "raster-opacity", 0.95); m.setPaintProperty("livebox", "line-opacity", 1); m.setPaintProperty("citydrains", "line-opacity", 0.4);
-    m.flyTo({ ...CITY_VIEW, duration: 2600, essential: true });
-    setStage("city"); deselect(); setBill(null);
-  };
-
-  // ---------- running the flood ----------
-  /** Plays one flood and resolves with the damage. During a fix the counter holds still, then drops at the end. */
-  const simulate = (rainMm: number, bl: number[], pl: number[][], how: Mode) => new Promise<{ out: Outcome; peak: Float32Array } | null>(resolve => {
-    const id = ++runId.current; let n = 0;
-    setMode(how); setStep(0); clearDry();
-    onFrame.current = msg => {
-      if (msg.run !== id) return;
-      if (id !== runId.current) { resolve(null); return; }
-      paintWater(msg.water); setStep(msg.step);
-      if (how === "rain") setNow({ rs: msg.rs, wet: msg.wet });
-      if (++n % 3 === 0 || msg.done) paintBuildings(msg.hmax);
-      if (msg.done) { lastPeak.current = msg.hmax; resolve({ out: { rs: msg.rs, wet: msg.wet }, peak: msg.hmax }); }
+  // ---------- rain and fixes ----------
+  const playRain = (id: string, from: Work, mm: number) => {
+    const o = live.current, m = map.current, a = city?.areas.find(x => x.id === id); if (!o || !m || !a) return;
+    const me = ++job.current; setPhase("rain"); setStep(0); setCounter({ rs: 0, wet: 0 }); setSpot(null); setHit(null); setTool(null); setFlash(null);
+    o.scene.saved(null, null); o.scene.water(new Float32Array(o.meta.w * o.meta.h), 1);
+    const c = areaView(a.bounds); m.easeTo({ ...c, zoom: 15.2, pitch: 64, bearing: c.bearing + 26, padding: { left: 0, right: 0, top: 130, bottom: 0 }, duration: 7500, essential: true, easing: t => t * (2 - t) });
+    onMsg.current = msg => {
+      if (msg.type !== "frame" || msg.id !== me || me !== job.current) return;
+      o.scene.water(msg.peak, 95); setStep(msg.step); setCounter({ rs: msg.rs, wet: msg.wet });
+      if (!msg.done) return;
+      const out = { rs: msg.rs, wet: msg.wet }; const untouched = !from.items.length && mm === AUG;
+      setW(id, x => ({ ...x, rain: mm, now: out, aug: mm === AUG ? out : x.aug, peak: msg.peak, first: untouched ? out : x.first, firstPeak: untouched ? msg.peak : x.firstPeak })); setPhase("idle");
+      m.easeTo({ ...areaView(a.bounds), duration: 2200, essential: true });
+      const first = o.plan.spots.find(s => !from.done[s.id]); if (first && mm === AUG) setTimeout(() => me === job.current && pickSpot(first.id), 2500);
     };
-    simWorker.current!.postMessage({ type: "run", id, rain: rainMm, blockage: bl, planted: pl, fast: how === "fix" });
+    o.worker.postMessage({ type: "rain", id: me, rain: mm, works: from.works });
+  };
+
+  /** Runs the same rain with new works, then sinks the water to its new level where it stands. */
+  const build = (next: Works, done: (saved: number, out: Outcome) => Partial<Work>) => new Promise<number>(res => {
+    const o = live.current, id = current, now = id ? workRef.current[id] : null; if (!o || !id || !now?.now || busy || now.rain !== AUG) return res(0);
+    const me = ++job.current; setPhase("fix"); setFlash(null); setHit(null);
+    if (next.blockage !== now.works.blockage) o.scene.blockage(next.blockage);
+    if (next.nalas.length > now.works.nalas.length) o.scene.nalas(next.nalas, true); if (next.manholes.length !== now.works.manholes.length) o.scene.manholes(next.manholes);
+    const t0 = performance.now();
+    onMsg.current = async msg => {
+      if (msg.type !== "solved" || msg.id !== me) return;
+      await wait(Math.max(0, (next.nalas.length > now.works.nalas.length ? 1700 : 900) - (performance.now() - t0))); if (me !== job.current) return;
+      const out = { rs: msg.rs, wet: msg.wet }, saved = now.now!.rs - out.rs;
+      o.scene.water(msg.peak, 3200); o.scene.saved(now.firstPeak, msg.peak); setCounter(out);
+      setW(id, x => ({ ...x, works: next, now: out, aug: out, peak: msg.peak, ...done(saved, out) }));
+      await wait(2600); if (me !== job.current) return; setFlash(saved); setPhase("idle"); res(saved);
+    };
+    o.worker.postMessage({ type: "solve", id: me, rain: now.rain, works: next });
   });
 
-  const rainNow = async (mm: number) => {
-    if (!ready || running || !city) return;
-    setRain(mm); setBill(null); deselect(); setNow({ rs: 0, wet: 0 }); setRunning(true);
-    const v = liveView(city);
-    map.current?.easeTo({ ...v, zoom: 15, bearing: v.bearing + 24, pitch: 62, padding: { left: 0, right: 0, top: 150, bottom: 60 }, duration: 8500, essential: true, easing: t => t * (2 - t) });
-    const r = await simulate(mm, blockage, planted, "rain"); if (!r) return;
-    setLast({ rain: mm, out: r.out }); setRunning(false);
-    map.current?.easeTo({ padding: LIVE_PAD, duration: 1200, essential: true });
+  const pickSpot = (id: number) => {
+    const o = live.current, m = map.current; if (!o || !m || (current && workRef.current[current]?.now && workRef.current[current].rain !== AUG)) return; const s = o.plan.spots[id];
+    setSpot(id); setChoice(s.best); setHit(null); setTool(null); setFlash(null); setPhoto(null); o.scene.select(null);
+    m.flyTo({ center: s.at, zoom: 16.1, pitch: 60, bearing: m.getBearing() + 12, padding: AREA_PAD, duration: 1900, essential: true });
   };
-
-  /** Reruns the same rain with changed drains and prints the before and after bill. */
-  const applyChange = async (info: { title: string; cost: number; kind: Bill["kind"]; note?: string }, bl: number[], pl: number[][]) => {
-    if (!ready || running) return;
-    setBill(null); setRunning(true);
-    let before = last?.rain === rain ? last.out : null;
-    if (!before) {
-      const r = await simulate(rain, blockage, planted, "rain"); if (!r) return;
-      before = r.out; await new Promise(res => setTimeout(res, 700));
-    }
-    const peak0 = lastPeak.current;
-    setBlockage(bl); bl.forEach((b, id) => map.current?.setFeatureState({ source: "segs", id }, { b }));
-    setPlanted(pl); setStale(true);
-    const r = await simulate(rain, bl, pl, "fix"); if (!r) return;
-    if (peak0) paintDry(peak0, r.peak);
-    setBill({ ...info, before, after: r.out, rain }); setNow(r.out); setLast({ rain, out: r.out }); setRunning(false);
+  const fixSpot = async () => {
+    if (!L || !w || !sel || busy) return; const o = todo(sel.options.find(x => x.kind === choice) ?? sel.options[0], w.works);
+    await build(add(w.works, o), saved => ({ done: { ...w.done, [sel.id]: o.kind }, items: [...w.items, { title: optionText(o, L.meta), where: spotName(sel), cost: optionCost(o, L.meta, costs), saved, spot: sel.id }] }));
   };
-
-  const fixSeg = (id: number) => {
-    const s = segments[id]; if (!s || running) return;
-    selectSeg(id); flyToSeg(s);
-    applyChange({ title: `${s.name}, stretch ${id + 1} cleaned`, cost: s.lengthKm * cleanCostPerKm, kind: "fix" }, blockage.map((b, i) => i === id ? 0 : b), planted);
+  const fixRest = async () => {
+    if (!L || !w || busy || !area) return; let sofar = w.works; const list = left.map(s => { const o = todo(s.options.find(x => x.kind === s.best)!, sofar); sofar = add(sofar, o); return { s, o }; });
+    setSpot(null); map.current?.flyTo({ ...areaView(area.bounds), duration: 1800, essential: true });
+    // the saving belongs to the whole set, so share it out by what each fix saves alone
+    const alone = list.reduce((a, { o }) => a + Math.max(o.saved, 1), 0);
+    await build(sofar, saved => ({ done: { ...w.done, ...Object.fromEntries(list.map(({ s, o }) => [s.id, o.kind])) }, items: [...w.items, ...list.map(({ s, o }) => ({ title: optionText(o, L.meta), where: spotName(s), cost: optionCost(o, L.meta, costs), saved: saved * Math.max(o.saved, 1) / alone, spot: s.id }))] }));
   };
-  const dirtyKm = segments.reduce((a, s) => a + (blockage[s.id] > 0 ? s.lengthKm : 0), 0);
-  const fixAll = () => {
-    if (running || !city) return;
-    deselect(); map.current?.flyTo({ ...liveView(city), duration: 1600, essential: true });
-    applyChange({ title: `All ${segments.length} nala stretches cleaned`, cost: dirtyKm * cleanCostPerKm, kind: "fix" }, blockage.map(() => 0), planted);
+  const cleanDrain = async (id: number) => {
+    if (!L || !w) return; const s = L.meta.segments[id];
+    await build({ ...w.works, blockage: w.works.blockage.map((x, i) => i === id ? 0 : x) }, saved => ({ items: [...w.items, { title: `Clean ${num(s.lengthKm * 1000)} m of drain`, where: `${s.name}, part ${s.part ?? id + 1}`, cost: s.lengthKm * costs.clean, saved }] }));
   };
-  const plantAt = (p: Plant) => {
-    if (running || planted.includes(p.path)) return;
-    deselect(); map.current?.flyTo({ center: cellLngLat(p.cell), zoom: 15.4, duration: 1400, essential: true });
-    applyChange({ title: "New nala built", cost: p.lengthKm * newDrainCostPerKm, kind: "plant", note: "The route is a first sketch to the nearest existing nala. It needs a site survey." }, blockage, [...planted, p.path]);
-  };
-
-  const deselect = () => { setSelected(prev => { if (prev !== null) map.current?.setFeatureState({ source: "segs", id: prev }, { sel: false }); return null; }); setPhoto(null); };
-  const selectSeg = (id: number) => { deselect(); setSelected(id); map.current?.setFeatureState({ source: "segs", id }, { sel: true }); };
-  segClick.current = id => { if (!running) { setBill(null); selectSeg(id); } };
-  const flyToSeg = (s: Segment) => map.current?.flyTo({ center: s.coords[Math.floor(s.coords.length / 2)], zoom: 15.7, pitch: 60, padding: { ...LIVE_PAD, right: 320 }, duration: 1600, essential: true });
-
-  // new-nala suggestions on the map
-  useEffect(() => {
-    const m = map.current; plantMarkers.current.forEach(p => p.remove()); plantMarkers.current = [];
-    if (!m || !analysis || stage !== "live" || !live.current) return;
-    (m.getSource("plant") as GeoJSONSource | undefined)?.setData({ type: "FeatureCollection", features: analysis.plant.map(s => ({ type: "Feature" as const, properties: { built: planted.includes(s.path) ? 1 : 0 }, geometry: { type: "LineString" as const, coordinates: s.path.map(cellLngLat) } })) });
-    analysis.plant.forEach((p, i) => {
-      const built = planted.includes(p.path);
-      const el = document.createElement("button"); el.className = `spot${built ? " built" : ""}`;
-      const tag = document.createElement("span"); tag.textContent = built ? "New nala built" : `No nala here (spot ${i + 1})`; el.append(tag);
-      el.onclick = () => plantAt(p);
-      plantMarkers.current.push(new maplibregl.Marker({ element: el }).setLngLat(cellLngLat(p.cell)).addTo(m));
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [analysis, planted, stage, ready, running, last, blockage]);
-
   const reset = () => {
-    const L = live.current; const m = map.current; if (!L || !m || !city) return;
-    cancelRun(); deselect(); setBill(null); setLast(null); setNow({ rs: 0, wet: 0 });
-    const base = L.meta.baseBlockage ?? DEFAULTS.baseBlockage;
-    setBlockage(L.meta.segments.map(() => base)); setPlanted([]);
-    L.meta.segments.forEach(s => m.setFeatureState({ source: "segs", id: s.id }, { b: base }));
-    const z = new Float32Array(L.meta.w * L.meta.h); paintWater(z); paintBuildings(z); clearDry();
-    rankWorker.current?.terminate(); rankWorker.current = null; setProgress(null); setStale(false);
-    fetch("/data/live/analysis.json").then(r => r.json()).then(setRawAnalysis).catch(() => {});
-    m.flyTo({ ...liveView(city), duration: 1600, essential: true });
+    if (!L || !current || busy) return; const fresh: Work = { works: { blockage: L.meta.segments.map(() => DEFAULTS.baseBlockage), nalas: [], manholes: [] }, done: {}, items: [], rain: 223.5, first: null, now: null, aug: null, firstPeak: null, peak: null };
+    L.scene.blockage(fresh.works.blockage); L.scene.nalas([], false); L.scene.manholes([]); setWork(all => ({ ...all, [current]: fresh })); playRain(current, fresh, 223.5);
   };
+
+  // ---------- tapping the map ----------
+  const streetAt = (lon: number, lat: number): { m: number; part: number[] } | null => {
+    if (!L) return null; const [x, y] = frame(L.meta.bounds).local(lon, lat); let best = { m: 1e9, part: [] as number[] };
+    for (const p of L.streets.parts) for (let i = 6; i + 3 < p.length; i += 2) { const ax = p[i] / 10, ay = p[i + 1] / 10, dx = p[i + 2] / 10 - ax, dy = p[i + 3] / 10 - ay; const t = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy || 1))); const d = Math.hypot(x - ax - dx * t, y - ay - dy * t); if (d < best.m) best = { m: d, part: p }; }
+    return best.m < 1e9 ? best : null;
+  };
+  const drainAt = (lon: number, lat: number) => {
+    if (!L) return null; const F = frame(L.meta.bounds), [x, y] = F.local(lon, lat); let best = { m: 1e9, id: -1 };
+    for (const s of L.meta.segments) for (let i = 0; i + 1 < s.coords.length; i++) { const [ax, ay] = F.local(...s.coords[i]), [bx, by] = F.local(...s.coords[i + 1]); const dx = bx - ax, dy = by - ay, t = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy || 1))); const d = Math.hypot(x - ax - dx * t, y - ay - dy * t); if (d < best.m) best = { m: d, id: s.id }; }
+    return best;
+  };
+  const partCells = (p: number[]) => { const F = frame(L!.meta.bounds), out = new Set<number>(); for (let i = 6; i + 3 < p.length; i += 2) for (let t = 0; t <= 4; t++) { const c = cellAt(L!.meta, ...F.lngLat((p[i] + (p[i + 2] - p[i]) * t / 4) / 10, (p[i + 1] + (p[i + 3] - p[i + 1]) * t / 4) / 10)); if (c >= 0) out.add(c); } return [...out]; };
+  const tap = async ({ lng, lat }: { lng: number; lat: number }) => {
+    if (!L || !w || busy || !current) return; const cell = cellAt(L.meta, lng, lat); if (cell < 0) return; const s = streetAt(lng, lat);
+    const say = (t: string) => { setNote(t); setTimeout(() => setNote(""), 3200); };
+    if (tool && looking) return;
+    if (tool === "manhole") {
+      if (!w.now) return; if (!s || s.m > 25) return say("Tap on a street. Manholes go in the road.");
+      if (w.works.manholes.includes(cell)) return say("There is already a manhole here.");
+      const col = L.meta.w, nearNala = w.works.nalas.some(p => p.some(c => Math.hypot(c % col - cell % col, Math.floor(c / col) - Math.floor(cell / col)) * L.meta.cellM <= MANHOLE_REACH_M));
+      if (s.part[5] > MANHOLE_REACH_M && !nearNala) return say(`No drain within ${MANHOLE_REACH_M} m. Build a nala here first.`);
+      const name = L.streets.names[s.part[0]] || "Unnamed street"; await build({ ...w.works, manholes: [...w.works.manholes, cell] }, saved => ({ items: [...w.items, { title: "Add 1 manhole", where: name, cost: costs.manhole, saved }] })); return;
+    }
+    if (tool === "nala") {
+      if (!w.now) return; const me = ++job.current; onMsg.current = async msg => {
+        if (msg.type !== "route" || msg.id !== me) return; if (msg.path.length < 4) return say("A drain already runs here. Tap further away from it.");
+        const name = (s && L.streets.names[s.part[0]]) || "Your own route"; await build({ ...w.works, nalas: [...w.works.nalas, msg.path] }, saved => ({ items: [...w.items, { title: `Build a ${num(msg.km * 1000)} m nala`, where: name, cost: msg.km * costs.build, saved }] }));
+      }; L.worker.postMessage({ type: "route", id: me, cell }); return;
+    }
+    const d = drainAt(lng, lat); setSpot(null); setFlash(null); setPhoto(null);
+    if (d && d.m < 16) { setHit({ kind: "drain", id: d.id }); L.scene.select(d.id); return; }
+    L.scene.select(null); if (!s || s.m > 25) { setHit(null); return; } const p = s.part, g = L.meta.segments[p[4]];
+    setHit({ kind: "street", name: L.streets.names[p[0]], cls: L.streets.classes[p[1]], len: p[2], fall: p[3], drain: g?.name ?? "", drainM: p[5], cells: partCells(p) });
+  };
+  const tapRef = useRef(tap); tapRef.current = tap;
+  useEffect(() => { const c = map.current?.getCanvas(); if (c) c.style.cursor = tool ? "crosshair" : ""; }, [tool]);
+  useEffect(() => { live.current?.scene.rain(raining ? ((w?.rain ?? 223.5) > 150 ? 1 : 0.5) : 0); }, [raining, w?.rain]);
+
+  // marked spots: a fence on the ground and a sign above it
+  const showSpots = !!L && !!w?.now && phase !== "rain";
+  useEffect(() => {
+    const m = map.current; if (!L || !m) return; L.scene.fences(showSpots ? spots.map(s => ({ ring: s.ring, done: !!w!.done[s.id], on: s.id === spot })) : []); if (!showSpots) return;
+    spotMarks.current = spots.map((s, i) => {
+      const done = !!w!.done[s.id], el = document.createElement("button"); el.className = `spot-pin${done ? " done" : ""}${s.id === spot ? " on" : ""}`; el.style.animationDelay = `${i * 60}ms`; el.setAttribute("aria-label", `${spotName(s)}: ${done ? "fixed" : NEED[s.best]}`);
+      const t = document.createElement("span"); t.textContent = done ? "✓" : String(i + 1); el.append(t); if (s.id === spot && !done) { const b = document.createElement("b"); b.textContent = NEED[s.best]; el.append(b); }
+      el.onclick = e => { e.stopPropagation(); pickRef.current(s.id); }; return new maplibregl.Marker({ element: el, anchor: "bottom" }).setLngLat(s.at).addTo(m);
+    });
+    return () => spotMarks.current.forEach(x => x.remove());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [L, showSpots, w?.done, spot]);
+  const pickRef = useRef(pickSpot); pickRef.current = id => { if (!busy) pickSpot(id); };
+
+  /** Kilometres of street with more than ankle-deep water. */
+  const allCells = useMemo(() => L ? L.streets.parts.map(p => ({ km: p[2] / 1000, cells: partCells(p) })) : [], [L]); // eslint-disable-line react-hooks/exhaustive-deps
+  const streetKm = useMemo(() => { const p = w?.peak; return p ? allCells.reduce((a, s) => a + (s.cells.some(c => p[c] > 0.15) ? s.km : 0), 0) : 0; }, [w?.peak, allCells]);
+  const totalKm = useMemo(() => allCells.reduce((a, s) => a + s.km, 0), [allCells]);
 
   const uploadPhoto = async (id: number, file: File) => {
-    const url = URL.createObjectURL(file); setPhoto({ url, busy: true });
+    if (!w || !L) return; const url = URL.createObjectURL(file); setPhoto({ url, busy: true });
     try {
-      const fd = new FormData(); fd.append("photo", await shrink(file), "photo.jpg");
-      const r = await fetch("/api/photo", { method: "POST", body: fd }); const j = await r.json();
-      if (!r.ok) throw new Error(j.error || "Claude could not read the photo. Try again.");
-      setPhoto({ url, busy: false, result: j });
-      if (j.is_drain) await applyChange({ title: `Claude reads stretch ${id + 1} as ${j.blockage_percent}% blocked`, cost: 0, kind: "photo", note: j.reason_en }, blockage.map((b, i) => i === id ? j.blockage_percent / 100 : b), planted);
+      const fd = new FormData(); fd.append("photo", await shrink(file), "photo.jpg"); const r = await fetch("/api/photo", { method: "POST", body: fd }); const j = await r.json();
+      if (!r.ok) throw new Error(j.error || "AI could not read the photo. Try again."); setPhoto({ url, busy: false, result: j });
+      if (j.is_drain) { await build({ ...w.works, blockage: w.works.blockage.map((x, i) => i === id ? j.blockage_percent / 100 : x) }, () => ({})); setFlash(null); setHit({ kind: "drain", id }); }
     } catch (e: any) { setPhoto({ url, busy: false, error: e.message }); }
   };
 
-  const ranked = useMemo(() => {
-    if (!analysis || !segments.length) return [];
-    return analysis.ranks.map(r => {
-      const s = segments[r.id]; const cost = s.lengthKm * cleanCostPerKm;
-      return { ...r, seg: s, cost, ratio: r.saved / Math.max(cost, 1), flag: analysis.flags[r.id]?.verdict ?? "ok" };
-    }).filter(r => r.saved > 0).sort((a, b) => b.ratio - a.ratio);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [analysis, cleanCostPerKm]);
-  const best = ranked.find(r => blockage[r.id] > 0);
-  const count = (v: Flag["verdict"]) => analysis?.flags.filter(f => f.verdict === v).length ?? 0;
-
-  const askBrief = async () => {
-    if (!analysis) return; setBrief({ busy: true });
-    const data = {
-      area: "Gujjar Nala corridor (Liaquatabad, Gulberg, North Nazimabad), Karachi", rain_mm: 223.5, rain_note: "Same as the record day of August 2020",
-      damage_now_rs: Math.round(analysis.base.rs), buildings_with_water_now: analysis.base.wet,
-      damage_if_all_nalas_cleaned_rs: Math.round(analysis.clean.rs), buildings_with_water_if_cleaned: analysis.clean.wet,
-      fix_first: ranked.slice(0, 3).map(r => ({ nala: r.seg.name, stretch: r.id + 1, length_km: r.seg.lengthKm, rs_saved: Math.round(r.saved), cleaning_cost_rs: Math.round(r.cost), rs_saved_per_rs_spent: +r.ratio.toFixed(1) })),
-      build_new: analysis.plant.map(p => ({ rs_saved: Math.round(p.saved), length_km: +p.lengthKm.toFixed(2), cost_rs: Math.round(p.lengthKm * newDrainCostPerKm) })),
-      too_small_stretches: analysis.flags.filter(f => f.verdict === "too_small").map(f => f.id + 1),
-      likely_choked_stretches: analysis.flags.filter(f => f.verdict === "choked").map(f => f.id + 1),
-      city_wide_estimate_rs: Math.round(cityRs), city_buildings_with_water: city?.wetBuildings,
-      assumptions: { nala_blockage_before_any_fix: DEFAULTS.baseBlockage, rs_per_m2_ground_floor: valuePerM2, cleaning_cost_per_km_rs: cleanCostPerKm, new_drain_cost_per_km_rs: newDrainCostPerKm },
-    };
-    try {
-      const r = await fetch("/api/brief", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(data) });
-      const j = await r.json(); if (!r.ok) throw new Error(j.error || "Claude could not write the briefing. Try again.");
-      setBrief(b => b && { busy: false, text: j.text });
-    } catch (e: any) { setBrief(b => b && { busy: false, error: e.message }); }
+  const applyAssumptions = (v: number, c: Costs) => {
+    const f = v / value; setValue(v); setCosts(c); live.current?.worker.postMessage({ type: "value", valuePerM2: v }); setCounter(x => ({ ...x, rs: x.rs * f }));
+    setWork(all => Object.fromEntries(Object.entries(all).map(([id, x]) => [id, { ...x, first: x.first && { ...x.first, rs: x.first.rs * f }, now: x.now && { ...x.now, rs: x.now.rs * f }, aug: x.aug && { ...x.aug, rs: x.aug.rs * f }, items: x.items.map(i => ({ ...i, saved: i.saved * f, cost: i.title.startsWith("Clean") ? i.cost * c.clean / costs.clean : i.title.startsWith("Build") ? i.cost * c.build / costs.build : i.cost * c.manhole / costs.manhole })) }])));
+    setSheet(null);
   };
+  useEffect(() => { const esc = (e: KeyboardEvent) => { if (e.key === "Escape") { setSheet(null); setTool(null); setHit(null); } }; addEventListener("keydown", esc); return () => removeEventListener("keydown", esc); }, []);
 
-  const applySettings = () => {
-    if (!draft) return;
-    const k = draft.value / valuePerM2;
-    setNow(n => ({ ...n, rs: n.rs * k })); setLast(l => l && { ...l, out: { ...l.out, rs: l.out.rs * k } }); setBill(null);
-    setValuePerM2(draft.value); setCleanCostPerKm(draft.clean); setNewDrainCostPerKm(draft.build);
-    simWorker.current?.postMessage({ type: "setValue", valuePerM2: draft.value });
-    setDraft(null);
-  };
-  const closeModals = () => { setShowSources(false); setDraft(null); setBrief(null); };
-
-  const sel = selected !== null ? segments[selected] : null;
-  const selRank = sel ? ranked.find(r => r.id === sel.id) : undefined;
-  const selFlag = sel && analysis ? analysis.flags[sel.id] : undefined;
-  const saved = bill ? bill.before.rs - bill.after.rs : 0;
-  const maxHot = city?.hotspots[0]?.rs ?? 1;
+  const planAreas: PlanArea[] = (city?.areas ?? []).filter(a => work[a.id]?.aug).map(a => ({ id: a.id, name: a.name, first: work[a.id].first!, now: work[a.id].aug!, items: work[a.id].items }));
+  const option = sel ? sel.options.find(o => o.kind === choice) ?? sel.options[0] : null;
+  const isDone = sel ? !!w?.done[sel.id] : false;
+  const pickedRs = (city?.areas ?? []).filter(a => picked.includes(a.id)).reduce((a, x) => a + x.rs * k, 0);
+  const savedHere = w?.first && w.aug ? w.first.rs - w.aug.rs : 0;
+  const looking = !!w?.now && w.rain !== AUG; // watching the smaller rain, so nothing can be fixed
 
   return (
-    <div className={`relative h-screen w-screen overflow-hidden ${cinema ? "cinema" : ""}`}>
-      <div className="absolute inset-0"><div ref={mapDiv} className="h-full w-full" /></div>
-      <Rain on={cinema && step < 160} heavy={rain > 150} />
-      <div className={`scrim-left absolute inset-0 pointer-events-none transition-opacity duration-1000 ${stage === "city" ? "" : "opacity-0"}`} />
-      <div className={`scrim-top absolute inset-x-0 top-0 h-72 pointer-events-none transition-opacity duration-1000 ${stage === "live" ? "" : "opacity-0"}`} />
+    <div className="relative h-screen w-screen overflow-hidden bg-paper text-ink">
+      <div className="absolute inset-0 isolate"><div ref={mapDiv} className="h-full w-full" /></div>
+      <div className={`storm absolute inset-0 pointer-events-none ${raining ? "on" : ""}`} />
+      <Rain on={raining} heavy={(w?.rain ?? 223.5) > 150} />
 
-      {/* top bar */}
-      <header className="absolute inset-x-0 top-0 z-10 flex items-center justify-between px-8 h-16 pointer-events-none">
-        <div className="flex items-center gap-3 pointer-events-auto">
-          <span className="text-lg font-bold">Barish ka Bill</span>
-          <span className="urdu text-[15px] text-fog" lang="ur">بارش کا بل</span>
-        </div>
-        <nav className="flex gap-6 text-sm pointer-events-auto">
-          {stage === "live" && <button onClick={backToCity} className="quiet">Whole city</button>}
-          <button onClick={() => setDraft({ value: valuePerM2, clean: cleanCostPerKm, build: newDrainCostPerKm })} className="quiet" disabled={running}>Assumptions</button>
-          <button onClick={() => setShowSources(true)} className="quiet">Sources</button>
-        </nav>
-      </header>
+      {error && <div role="alert" className="card absolute left-1/2 top-24 z-30 -translate-x-1/2 px-5 py-3">{error}{current && <button onClick={backToCity} className="link ml-3">Back to the city</button>}</div>}
+      {!city && !error && <div className="absolute inset-0 grid place-items-center text-lg text-dim">Loading the map of Karachi</div>}
 
-      {/* CITY */}
-      {stage === "city" && city && (
+      {/* CITY: pick areas */}
+      {city && !current && (
         <>
-          <main className="absolute left-8 top-16 bottom-0 w-[520px] flex flex-col justify-center pb-10 rise pointer-events-none">
-            <p className="text-xl text-paper/90">If the rain of August 2020 falls again, Karachi&apos;s bill is</p>
-            <h1 className="big mt-4 text-damage text-[clamp(84px,9.4vw,148px)]">
-              <span className="block">Rs {Math.round(shownCity / 1e7).toLocaleString("en-IN")}</span>
-              <span className="block">crore</span>
-            </h1>
-            <p className="mt-6 text-lg leading-snug text-paper/90 max-w-[440px]">
-              One day, {city.rainMm} mm. Water gets inside an estimated <b className="num">{city.wetBuildings.toLocaleString("en-IN")}</b> of {(city.buildings / 1e5).toFixed(1)} lakh buildings.
-            </p>
-            <button onClick={enterLive} className="primary mt-8 self-start px-6 py-3.5 text-base pointer-events-auto">See it flood Gujjar Nala in 3D</button>
-            <p className="mt-7 text-[13px] leading-snug text-fog max-w-[440px]">
-              Model estimate of building damage, assuming nalas start 85% blocked. Built from public ground, building and drain data.{" "}
-              <button className="underline underline-offset-2 hover:text-paper pointer-events-auto" onClick={() => setShowSources(true)}>See sources</button>
-            </p>
-          </main>
-          <aside className="absolute right-8 top-20 w-[270px] panel p-4 rise hidden lg:block" style={{ animationDelay: ".5s" }}>
-            <h2 className="text-sm font-semibold">Worst-hit areas</h2>
-            <div className="mt-2">
-              {city.hotspots.slice(0, 8).map((h, i) => (
-                <button key={h.name} onClick={() => focusHotspot(h)} className="group w-full py-1.5 text-left">
-                  <span className="flex justify-between gap-2 text-[13px]">
-                    <span className="truncate text-paper/90 group-hover:text-white"><span className="inline-block w-4 text-fog num">{i + 1}</span>{h.name}</span>
-                    <span className="num shrink-0 text-fog group-hover:text-paper">{rs(h.rs * valuePerM2 / DEFAULTS.valuePerM2)}</span>
-                  </span>
-                  <span className="mt-1 ml-4 block h-[3px] rounded bg-line"><span className="block h-full rounded bg-damage" style={{ width: `${h.rs / maxHot * 100}%` }} /></span>
-                </button>
-              ))}
+          <main className="card rise absolute bottom-5 left-5 top-5 flex w-[410px] max-w-[calc(100vw-40px)] flex-col">
+            <div className="px-6 pt-5">
+              <div className="flex items-center justify-between"><span className="text-xl font-extrabold tracking-tight">Rainbill</span><button onClick={() => setSheet("about")} className="link text-sm">About the numbers</button></div>
+              <p className="mt-5 text-[15px] text-dim">One day of rain like August 2020 can cost Karachi</p>
+              <h1 className="big mt-1 text-[clamp(38px,5.6vh,54px)] text-damage"><Count to={city.totalRs * k} ms={1800} show={rs} /></h1>
+              <p className="mt-2 text-sm text-dim num">Our estimate. Water gets inside {num(city.wetBuildings)} of {num(city.buildings)} buildings.</p>
+              <h2 className="mt-5 text-lg font-bold">Which areas do you want to fix?</h2>
             </div>
-          </aside>
+            <div className="scroll-thin mt-2 min-h-0 flex-1 overflow-auto px-3">
+              {city.areas.map((a, i) => { const on = picked.includes(a.id); return (
+                <button key={a.id} aria-pressed={on} onClick={() => toggle(a.id)} className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors ${on ? "bg-sky" : "hover:bg-wash"}`}>
+                  <span className={`grid h-7 w-7 shrink-0 place-items-center rounded-full text-sm font-bold ${on ? "bg-blue text-white" : "bg-wash text-dim"}`}>{on ? "✓" : i + 1}</span>
+                  <span className="min-w-0 flex-1"><span className="block truncate font-semibold">{a.name}</span><span className="block text-[13px] text-dim num">{num(a.wet)} buildings get water inside</span></span>
+                  <span className="num shrink-0 text-sm font-semibold text-damage">{rs(a.rs * k)}</span>
+                </button>); })}
+            </div>
+            <div className="border-t border-line p-4">
+              <button disabled={!picked.length} onClick={() => openArea(picked[0])} className="primary w-full py-3.5 text-lg">{picked.length ? `Start the rain in ${picked.length === 1 ? city.areas.find(a => a.id === picked[0])!.name : `${picked.length} areas`}` : "Pick one or more areas"}</button>
+              <p className="mt-2 text-center text-[13px] text-dim num">{picked.length ? `${rs(pickedRs)} at risk in what you picked` : "Tap the list or the boxes on the map"}</p>
+            </div>
+          </main>
+          <div className="card absolute right-5 top-5 p-1 text-sm">
+            <div className="flex">{([["flood", "Where water stands"], ["needs", "What each place needs"]] as const).map(([v, t]) => <button key={v} aria-pressed={layer === v} onClick={() => { setLayer(v); setNeed(null); }} className={`rounded-lg px-3.5 py-2 font-semibold ${layer === v ? "bg-ink text-white" : "text-dim hover:text-ink"}`}>{t}</button>)}</div>
+            {layer === "needs" && <div className="space-y-1.5 px-3 pb-2 pt-3">{([["#0a9ab4", "Clean the drains"], ["#7b52d6", "Build a new nala"], ["#e08a00", "Add manholes or a bigger drain"]] as const).map(([c, t]) => <div key={t} className="flex items-center gap-2"><i className="h-3 w-3 rounded-sm" style={{ background: c }} />{t}</div>)}</div>}
+          </div>
+          {need && <div className="card rise absolute right-5 top-52 w-[290px] p-4" role="status">
+            <div className="flex justify-between gap-2"><h3 className="text-lg font-bold leading-tight">{need.name}</h3><button onClick={() => setNeed(null)} aria-label="Close" className="text-dim hover:text-ink">✕</button></div>
+            <p className="mt-2 font-semibold">{need.need === "clean" ? "Clean the drains" : need.need === "build" ? "Build a new nala" : "Add manholes or a bigger drain"}</p>
+            <p className="mt-1 text-sm text-dim">{need.need === "clean" ? `Cleaning the drains cuts the damage from ${rs(need.rs * k)} to ${rs(need.clean * k)}.` : need.need === "build" ? `The known drains are too far away. Even with all of them clean, ${rs(need.clean * k)} of ${rs(need.rs * k)} stays.` : `A drain is close, but clean drains still leave ${rs(need.clean * k)} of ${rs(need.rs * k)}.`}</p>
+            <p className="mt-2 text-sm text-dim num">{num(need.wet)} buildings get water inside.</p>
+          </div>}
         </>
       )}
 
-      {/* LIVE: counter */}
-      {stage === "live" && (
-        <section className="absolute inset-x-0 top-14 text-center pointer-events-none">
-          <p className="text-sm text-fog">{running && mode === "fix" ? "Same rain, drains changed. Working out the new bill" : bill ? `New estimated bill, ${rain} mm of rain` : now.rs > 0 ? `Estimated flood damage, ${rain} mm of rain` : "Gujjar Nala, before the rain"}</p>
-          <div className={`big mt-2 transition-[font-size,color] duration-500 ${cinema ? "text-[clamp(72px,9vw,136px)]" : "text-[clamp(56px,6vw,88px)]"} ${bill && saved > 0 && bill.kind !== "photo" ? "text-saved" : now.rs > 0 ? "text-damage" : "text-fog"} ${running && mode === "fix" ? "opacity-60" : ""}`}>{rsCounter(shownDmg)}</div>
-          <p className="mt-2 text-[15px] num">
-            {bill && bill.kind !== "photo" && saved > 0
-              ? <span className="drop inline-block font-semibold text-saved">Down {rs(saved)} from {rsCounter(bill.before.rs)}</span>
-              : now.rs > 0 ? `Water inside ${now.wet.toLocaleString("en-IN")} of ${(live.current?.nB ?? 0).toLocaleString("en-IN")} buildings`
-              : <span className="text-fog">{(live.current?.nB ?? 34565).toLocaleString("en-IN")} real buildings, all dry</span>}
-          </p>
-        </section>
-      )}
-
-      {/* LIVE: fix list */}
-      {stage === "live" && (
-        <aside className={`absolute left-6 top-20 bottom-6 w-[348px] panel flex flex-col transition-all duration-700 ${cinema ? "-translate-x-[110%] opacity-0" : ""}`} inert={cinema}>
-          <div className="px-4 pt-4">
-            <h2 className="font-semibold">Fix these first</h2>
-            <p className="mt-0.5 text-[13px] text-fog">Rupees saved for every Rs 1 of cleaning, each stretch fixed on its own.</p>
-            {analysis && <p className="mt-2 text-[13px] text-fog num">{segments.length} stretches checked: <span className="text-paper">{count("choked")} likely choked, {count("too_small")} too small</span></p>}
-            {progress && <p className="mt-2 text-[13px] text-water num">Ranking stretches, {progress.done} of {progress.total}</p>}
-            {stale && !progress && <button onClick={() => rerank(blockage, planted)} disabled={running} className="mt-2 text-[13px] text-water underline underline-offset-2">Drains changed. Rank again</button>}
-          </div>
-          <div className="mt-3 flex-1 min-h-0 overflow-auto scroll-thin px-2">
-            {(showAll ? ranked : ranked.slice(0, 5)).map(r => (
-              <button key={r.id} disabled={running} onClick={() => { setBill(null); selectSeg(r.id); flyToSeg(r.seg); }}
-                className={`w-full rounded-lg px-2 py-2 text-left flex items-center gap-3 ${selected === r.id ? "bg-white/10" : "hover:bg-white/5"}`}>
-                <span className="big w-[56px] shrink-0 text-2xl text-saved">{perRupee(r.ratio)}</span>
-                <span className="min-w-0">
-                  <span className="block text-sm font-medium truncate">{r.seg.name}, stretch {r.id + 1}</span>
-                  <span className="block text-xs text-fog num">Saves {rs(r.saved)}, costs {rs(r.cost)}</span>
-                  {(blockage[r.id] === 0 || r.flag !== "ok") && <span className={`block text-xs ${blockage[r.id] === 0 ? "text-saved" : "text-[#ff8fa3]"}`}>{blockage[r.id] === 0 ? "Cleaned" : r.flag === "too_small" ? "Too small, needs widening" : "Likely choked"}</span>}
-                </span>
-              </button>
-            ))}
-            {ranked.length > 5 && <button onClick={() => setShowAll(!showAll)} className="quiet px-2 py-2 text-[13px]">{showAll ? "Show top 5" : `Show all ${ranked.length}`}</button>}
-            {analysis && analysis.plant.length > 0 && (
-              <div className="mt-2 border-t border-line px-2 pt-3 pb-2">
-                <h2 className="font-semibold text-sm">Build a new nala</h2>
-                <p className="mt-0.5 text-[13px] text-fog">Water collects here and no nala exists.</p>
-                {analysis.plant.map((p, i) => {
-                  const built = planted.includes(p.path);
-                  return (
-                    <div key={i} className="mt-2.5 flex items-center justify-between gap-2">
-                      <div><div className="text-sm">Spot {i + 1}, {p.lengthKm.toFixed(1)} km</div><div className="text-xs text-fog num">Saves {rs(p.saved)}, costs {rs(p.lengthKm * newDrainCostPerKm)}</div></div>
-                      <button disabled={built || running || !ready} onClick={() => plantAt(p)} className="secondary px-3 py-1.5 text-[13px]">{built ? "Built" : "Build"}</button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-          <div className="p-3 flex gap-2 border-t border-line">
-            <button onClick={askBrief} disabled={!analysis || running} className="secondary flex-1 py-2.5 text-sm">Brief the Mayor</button>
-            <button onClick={reset} disabled={running} className="quiet px-3 text-sm">Reset</button>
-          </div>
-        </aside>
-      )}
-
-      {/* LIVE: main controls */}
-      {stage === "live" && (
-        <div className={`absolute bottom-8 z-10 flex flex-col items-center gap-3 transition-all duration-700 -translate-x-1/2 ${cinema ? "left-1/2" : "left-1/2 lg:left-[calc(50%+46px)]"}`}>
-          {loadError ? <div className="panel px-5 py-3 text-sm">{loadError}</div>
-            : !ready ? <div className="panel px-5 py-3 text-sm">Loading 34,565 buildings</div>
-            : running ? (
-              <div className="panel px-5 py-3 w-[300px]">
-                <div className="flex justify-between text-sm"><span>{step < 160 ? "Rain falling" : "Water draining"}</span><span className="text-fog num">{rain} mm</span></div>
-                <div className="mt-2 h-1 rounded bg-line overflow-hidden"><div className="h-full bg-water" style={{ width: `${step / 3.6}%` }} /></div>
-              </div>
-            ) : (
-              <div className="panel p-2 flex items-stretch gap-2">
-                {last && best && (
-                  <button onClick={() => fixSeg(best.id)} className="primary px-5 py-2.5 text-left whitespace-nowrap">
-                    <span className="block text-base">Fix {planted.length || stale ? "the next" : "this"} drain</span>
-                    <span className="block text-xs font-normal opacity-70 num">Stretch {best.id + 1}, {rs(best.cost)}</span>
-                  </button>
-                )}
-                {last && dirtyKm > 0 && (
-                  <button onClick={fixAll} className="secondary px-4 py-2.5 text-left whitespace-nowrap">
-                    <span className="block text-sm">Clean them all</span><span className="block text-xs text-fog num">{rs(dirtyKm * cleanCostPerKm)}</span>
-                  </button>
-                )}
-                {[...RAIN_PRESETS].reverse().map((p, i) => (
-                  <button key={p.mm} onClick={() => rainNow(p.mm)} className={`${!last && i === 0 ? "primary px-6" : "secondary px-4"} py-2.5 text-left whitespace-nowrap`}>
-                    <span className={`block ${!last && i === 0 ? "text-base" : "text-sm"}`}>Rain {p.label}</span>
-                    <span className="block text-xs font-normal opacity-70">{p.sub}</span>
-                  </button>
-                ))}
-              </div>
-            )}
-        </div>
-      )}
-
-      {/* LIVE: selected stretch */}
-      {stage === "live" && sel && !bill && !cinema && (
-        <aside className="absolute right-6 top-20 w-[300px] max-h-[calc(100vh-200px)] overflow-auto scroll-thin panel p-4 rise">
-          <div className="flex items-start justify-between">
-            <div><h2 className="text-lg font-semibold leading-tight">{sel.name}</h2><p className="text-[13px] text-fog">Stretch {sel.id + 1}, {(sel.lengthKm * 1000).toFixed(0)} m long</p></div>
-            <button onClick={deselect} className="quiet px-1" aria-label="Close">✕</button>
-          </div>
-          <div className="mt-4 flex justify-between text-sm"><span>Blocked{photo?.result?.is_drain ? " (from photo)" : blockage[sel.id] > 0 ? " (assumed)" : ""}</span><span className="num font-semibold">{Math.round((blockage[sel.id] ?? 0) * 100)}%</span></div>
-          <div className="mt-1.5 h-1.5 rounded bg-line overflow-hidden"><div className="h-full rounded bg-[#ff4d6d] transition-all duration-700" style={{ width: `${(blockage[sel.id] ?? 0) * 100}%` }} /></div>
-          {selFlag && selFlag.verdict !== "ok" && (
-            <p className="mt-3 text-[13px] leading-snug text-[#ffb3c0]">
-              {selFlag.verdict === "too_small"
-                ? `Too small. Water still stands ${selFlag.depthClean.toFixed(2)} m deep beside it when clean, so widening helps more than cleaning.`
-                : `Likely choked. Water stands ${selFlag.depthBlocked.toFixed(2)} m deep beside it, and cleaning brings that to ${selFlag.depthClean.toFixed(2)} m.`}
-            </p>
-          )}
-          <dl className="mt-3 text-sm num">
-            <div className="flex justify-between py-1.5 border-t border-line"><dt className="text-fog">Cleaning costs</dt><dd>{rs(sel.lengthKm * cleanCostPerKm)}</dd></div>
-            <div className="flex justify-between py-1.5 border-t border-line"><dt className="text-fog">Saves at 223.5 mm</dt><dd className="text-saved">{selRank ? rs(selRank.saved) : blockage[sel.id] === 0 ? "Already clean" : "Under Rs 1"}</dd></div>
-          </dl>
-          <button disabled={!ready || running || blockage[sel.id] === 0} onClick={() => fixSeg(sel.id)} className="primary mt-3 w-full py-2.5">{blockage[sel.id] === 0 ? "Cleaned" : "Fix this drain"}</button>
-          <label className={`secondary mt-2 w-full py-2.5 text-sm grid place-items-center cursor-pointer focus-within:border-water ${running || photo?.busy ? "opacity-40 pointer-events-none" : ""}`}>
-            Check a photo with Claude
-            <input type="file" accept="image/*" className="sr-only" onChange={e => { const f = e.target.files?.[0]; if (f) uploadPhoto(sel.id, f); e.target.value = ""; }} />
-          </label>
-          {photo && (
-            <div className="mt-3 flex gap-3 items-start rise">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={photo.url} alt="Uploaded nala" className="w-20 h-20 object-cover rounded-lg" />
-              <div className="text-[13px] flex-1 leading-snug">
-                {photo.busy && "Claude is reading the photo"}
-                {photo.error && <span className="text-[#ffb3c0]">{photo.error}</span>}
-                {photo.result && (photo.result.is_drain ? (
-                  <>
-                    <div className="font-semibold">{photo.result.blockage_percent}% blocked, {photo.result.main_material}</div>
-                    <div className="text-fog mt-0.5">{photo.result.reason_en}</div>
-                    <div className="urdu mt-1" dir="rtl" lang="ur">{photo.result.reason_ur}</div>
-                    <div className="text-fog mt-0.5">Claude&apos;s confidence: {photo.result.confidence}</div>
-                  </>
-                ) : "This does not look like a drain, so nothing changed.")}
-              </div>
+      {/* AREA: top */}
+      {area && (
+        <>
+          <header className="absolute inset-x-5 top-5 z-10 flex items-start justify-between pointer-events-none">
+            <nav className="card pointer-events-auto flex max-w-[60vw] items-center gap-1 overflow-x-auto p-1 text-sm">
+              <button onClick={backToCity} className="shrink-0 rounded-lg px-3 py-2 font-semibold hover:bg-wash">← City</button>
+              {touring.map(id => { const a = city!.areas.find(x => x.id === id)!; return <button key={id} disabled={busy} onClick={() => id !== current && openArea(id)} aria-current={id === current} className={`shrink-0 rounded-lg px-3 py-2 font-semibold ${id === current ? "bg-ink text-white" : "text-dim hover:text-ink"}`}>{work[id]?.items.length ? "✓ " : ""}{a.name}</button>; })}
+            </nav>
+            <div className="card pointer-events-auto flex gap-1 p-1 text-sm">
+              <button onClick={() => setSheet("about")} className="rounded-lg px-3 py-2 font-semibold text-dim hover:text-ink">About the numbers</button>
+              <button onClick={() => setSheet("plan")} disabled={!planAreas.length || busy} className="rounded-lg bg-blue px-3.5 py-2 font-semibold text-white disabled:bg-wash disabled:text-dim">Your plan</button>
             </div>
-          )}
+          </header>
+          <section className={`pointer-events-none absolute left-1/2 z-[5] -translate-x-1/2 text-center transition-all duration-700 ${phase === "rain" ? "top-20" : "top-5"}`}>
+            <div className={`card inline-block px-7 py-3 ${phase === "rain" ? "scale-110" : ""} transition-transform duration-700`}>
+              <p className="text-sm font-semibold text-dim">{phase === "rain" ? (raining ? `It is raining on ${area.name}` : "The rain has stopped") : phase === "fix" ? "Water is going down" : looking ? "This smaller rain costs" : w?.items.length ? "Damage now" : w?.now ? "This rain costs" : area.name}</p>
+              <p className={`big text-[clamp(34px,3.6vw,52px)] ${w?.items.length && phase !== "rain" ? "text-saved" : "text-damage"}`}>{counter.rs > 0 ? <Count to={counter.rs} ms={phase === "fix" ? 3000 : 260} show={rsCounter} /> : ready || phase === "rain" ? "Rs 0" : "Getting ready"}</p>
+              <p className="num text-[13px] text-dim">{flash && flash > 0 ? <b className="drop inline-block text-saved">{rs(flash)} saved</b> : counter.wet ? <>Water inside {num(counter.wet)} buildings{phase === "idle" && streetKm > 0 && `, ${num(streetKm)} of ${num(totalKm)} km of streets`}</> : `${num(area.buildings)} buildings, ${num(area.streetKm)} km of streets`}</p>
+              {phase === "rain" && <div className="mt-2 h-1.5 overflow-hidden rounded bg-wash"><div className="h-full bg-blue transition-[width] duration-100" style={{ width: `${Math.min(100, step / RAIN_STEPS * 100)}%` }} /></div>}
+            </div>
+          </section>
+        </>
+      )}
+
+      {/* AREA: what each spot needs */}
+      {area && L && w?.now && phase !== "rain" && (
+        <aside className="card rise absolute bottom-5 left-5 top-[84px] flex w-[300px] flex-col">
+          <div className="px-4 pt-4"><h2 className="text-lg font-bold leading-tight">{left.length ? `${left.length} ${left.length === 1 ? "spot needs" : "spots need"} work` : "Every spot is fixed"}</h2><p className="mt-0.5 text-[13px] text-dim">{savedHere > 0 ? `${rs(savedHere)} saved here so far` : "Worst first"}</p></div>
+          <div className="scroll-thin mt-2 min-h-0 flex-1 overflow-auto px-2">
+            {spots.map((s, i) => { const done = w.done[s.id]; return (
+              <button key={s.id} disabled={busy || looking} onClick={() => pickSpot(s.id)} aria-pressed={spot === s.id} className={`flex w-full items-center gap-2.5 rounded-xl px-2 py-2 text-left ${spot === s.id ? "bg-sky" : "hover:bg-wash"}`}>
+                <span className={`grid h-9 w-9 shrink-0 place-items-center rounded-lg ${done ? "bg-saved text-white" : "bg-wash text-ink"}`}><FixIcon kind={done ?? s.best} /></span>
+                <span className="min-w-0 flex-1"><span className="block truncate text-sm font-semibold"><span className="text-dim num">{i + 1}</span> {spotName(s)}</span><span className={`block text-[13px] ${done ? "font-semibold text-saved" : "text-dim"}`}>{done ? "Fixed" : NEED[s.best]}</span></span>
+                {!done && <span className="num shrink-0 text-[13px] font-semibold text-damage">{rs(s.rs * k).replace("Rs ", "")}</span>}
+              </button>); })}
+          </div>
+          {looking && <div className="px-3 pb-2 pt-2"><p className="px-1 text-[13px] text-dim">You are looking at a smaller rain. Your plan stays on August 2020.</p><button disabled={busy} onClick={() => playRain(current!, w, AUG)} className="primary mt-2 w-full py-2.5">Back to August 2020</button></div>}
+          {!looking && Object.keys(w.done).length > 0 && left.length > 1 && <div className="px-3 pb-1 pt-2"><button disabled={busy} onClick={fixRest} className="secondary w-full py-2 text-sm">Fix the other {left.length} at once</button></div>}
+          {!looking && !left.length && !sel && <div className="px-3 pb-2 pt-2"><button disabled={busy} onClick={() => nextArea ? openArea(nextArea) : setSheet("plan")} className="primary w-full py-3">{nextArea ? `Go to ${city!.areas.find(a => a.id === nextArea)!.name}` : "See your plan"}</button></div>}
+          <div className="mt-1 border-t border-line p-3">
+            <p className="text-[13px] font-semibold text-dim">Try your own idea</p>
+            <div className="mt-1.5 flex gap-2">{(["manhole", "nala"] as const).map(t => <button key={t} disabled={busy || looking} aria-pressed={tool === t} onClick={() => { setTool(tool === t ? null : t); setSpot(null); setHit(null); setFlash(null); }} className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg border py-2 text-[13px] font-semibold ${tool === t ? "border-blue bg-blue text-white" : "border-line hover:bg-wash"}`}><FixIcon kind={t} size={16} />{t === "manhole" ? "Manhole" : "Nala"}</button>)}</div>
+            <div className="mt-2.5 flex items-center justify-between text-[13px]"><span className="flex gap-3">{RAIN_PRESETS.map(p => <button key={p.mm} disabled={busy} title={p.sub} onClick={() => playRain(current!, w, p.mm)} className={w.rain === p.mm ? "font-bold" : "link"}>{p.label}</button>)}</span><button onClick={reset} disabled={busy} className="link">Start again</button></div>
+          </div>
         </aside>
       )}
 
-      {/* LIVE: the bill */}
-      {stage === "live" && bill && (
-        <aside className="slip absolute right-6 top-20 w-[300px] max-h-[calc(100vh-190px)] overflow-auto" aria-live="polite">
-          <div className="flex items-center justify-between"><span className="font-bold">Barish ka Bill</span><button onClick={() => setBill(null)} aria-label="Close" className="px-1 opacity-60 hover:opacity-100">✕</button></div>
-          <p className="mt-3 text-[15px] font-semibold leading-snug">{bill.title}</p>
-          {bill.note && <p className="mt-1 text-[13px] leading-snug opacity-80">{bill.note}</p>}
-          <div className="mt-3 num">
-            <div className="slip-row"><span>Bill before</span><span className={bill.kind === "photo" ? "" : "line-through opacity-70"}>{rsCounter(bill.before.rs)}</span></div>
-            <div className="slip-row"><span>Bill after</span><b>{rsCounter(bill.after.rs)}</b></div>
-            <div className="slip-row"><span>Buildings with water</span><span>{bill.before.wet.toLocaleString("en-IN")} → {bill.after.wet.toLocaleString("en-IN")}</span></div>
-            {bill.kind !== "photo" && <div className="slip-row"><span>{bill.kind === "plant" ? "Cost to build" : "Cost to clean"}</span><span>{rs(bill.cost)}</span></div>}
-          </div>
-          {bill.kind === "photo" ? (
-            <><p className="mt-4 text-sm">The photo changes the estimate by</p><p className="big mt-1 text-4xl">{saved >= 0 ? "−" : "+"}{rs(Math.abs(saved))}</p></>
+      {/* AREA: one spot and its fixes */}
+      {area && L && w?.now && sel && option && phase !== "rain" && (
+        <aside key={sel.id} className="card rise scroll-thin absolute right-5 top-[84px] max-h-[calc(100vh-104px)] w-[330px] overflow-auto p-5" aria-live="polite">
+          <p className="text-[13px] font-semibold text-dim">Spot {sel.id + 1} of {spots.length}</p>
+          <h2 className="text-xl font-bold leading-tight">{spotName(sel)}</h2>
+          {isDone ? (
+            <>
+              <p className="mt-3 text-[15px]"><b className="text-saved">Fixed.</b> {w.items.filter(i => i.spot === sel.id).map(i => `${i.title} for ${rs(i.cost)}`).join(", ")}.</p>
+              <p className="mt-1 text-[15px] text-dim num">Saves {rs(w.items.filter(i => i.spot === sel.id).reduce((a, i) => a + i.saved, 0))} every time it rains like this.</p>
+              {left.length ? <button disabled={busy} onClick={() => pickSpot(left[0].id)} className="primary mt-4 w-full py-3 text-lg">Next spot</button>
+                : nextArea ? <button disabled={busy} onClick={() => openArea(nextArea)} className="primary mt-4 w-full py-3 text-lg">Go to {city!.areas.find(a => a.id === nextArea)!.name}</button>
+                : <button disabled={busy} onClick={() => setSheet("plan")} className="primary mt-4 w-full py-3 text-lg">See your plan</button>}
+            </>
           ) : (
-            <><p className="mt-4 text-sm">Every Rs 1 spent saves</p><p className="big mt-1 text-[68px]">{perRupee(saved / Math.max(bill.cost, 1))}</p></>
+            <>
+              <p className="mt-2 text-[15px] leading-snug">Water reaches <b>{sel.depth.toFixed(1)} m</b> and gets into <b className="num">{num(sel.wet)}</b> buildings. {why(sel, option)}</p>
+              <h3 className="mt-4 text-sm font-bold">How to fix it</h3>
+              <div role="radiogroup" className="mt-1.5 space-y-2">
+                {[...sel.options].sort((a, b) => (a.kind === sel.best ? -1 : b.kind === sel.best ? 1 : 0)).map(x => todo(x, w.works)).map(o => { const on = o.kind === option.kind; return (
+                  <button key={o.kind} role="radio" aria-checked={on} disabled={busy} onClick={() => setChoice(o.kind)} className={`flex w-full items-start gap-3 rounded-xl border-2 p-3 text-left transition-colors ${on ? "border-blue bg-sky" : "border-line hover:border-dim"}`}>
+                    <span className="mt-0.5 text-blue"><FixIcon kind={o.kind} size={24} /></span>
+                    <span className="min-w-0 flex-1"><span className="block font-semibold leading-tight">{optionText(o, L.meta)}</span><span className="mt-0.5 block text-[13px] text-dim num">Costs {rs(optionCost(o, L.meta, costs))}</span><span className="block text-[13px] font-semibold text-saved num">{o.saved * k >= 1e5 ? `Saves ${rs(o.saved * k)}` : "Hardly helps here"}</span></span>
+                    {o.kind === sel.best && <span className="rounded-md bg-ink px-1.5 py-0.5 text-[11px] font-bold text-white">Best</span>}
+                  </button>); })}
+              </div>
+              <button disabled={busy} onClick={fixSpot} className="primary mt-4 w-full py-3 text-lg">{busy ? "Working on it" : option.kind === "clean" ? "Clean it" : option.kind === "nala" ? "Build it" : "Put them in"}</button>
+              <p className="mt-2 text-xs leading-snug text-dim">Estimates for one rain like August 2020. Survey the site before spending.</p>
+            </>
           )}
-          <p className="mt-3 text-xs leading-snug opacity-75">Model estimate for one {bill.rain} mm day. Costs are assumptions you can change.</p>
         </aside>
       )}
 
-      {/* LIVE: legend */}
-      {stage === "live" && !cinema && (
-        <div className="absolute right-16 bottom-8 panel px-3 py-2.5 text-xs space-y-1.5 hidden [@media(min-width:1280px)_and_(min-height:740px)]:block">
-          <div className="flex items-center gap-2"><span className="w-5 h-1 rounded bg-[#ff4d6d]" />Choked nala</div>
-          <div className="flex items-center gap-2"><span className="w-5 h-1 rounded bg-saved" />Clean nala</div>
-          <div className="flex items-center gap-2"><span className="w-5 border-t-2 border-dashed border-paper" />Suggested new nala</div>
-          <div className="flex items-center gap-2"><span className="flex"><i className="w-2.5 h-2.5 bg-[#ffd08a]" /><i className="w-2.5 h-2.5 bg-[#ff9a5c]" /><i className="w-2.5 h-2.5 bg-[#f4533a]" /></span>Water inside, ankle to waist</div>
-          {bill && <div className="flex items-center gap-2"><span className="w-2.5 h-2.5 bg-saved" />Dry after the fix</div>}
-        </div>
+      {/* AREA: a street or a drain you tapped */}
+      {area && L && w && hit && phase !== "rain" && !sel && (
+        <aside className="card rise scroll-thin absolute right-5 top-[84px] max-h-[calc(100vh-104px)] w-[310px] overflow-auto p-5">
+          <button onClick={() => { setHit(null); L.scene.select(null); }} aria-label="Close" className="float-right text-dim hover:text-ink">✕</button>
+          {hit.kind === "street" ? (() => { const d = w.peak ? Math.max(0, ...hit.cells.map(c => w.peak![c])) : 0; return (
+            <>
+              <p className="text-[13px] font-semibold text-dim">{CLASS_NAME[hit.cls] ?? "Street"}, {hit.len} m</p><h2 className="text-lg font-bold leading-tight">{hit.name || "Unnamed street"}</h2>
+              <p className={`mt-3 text-[15px] font-semibold ${d > 0.15 ? "text-damage" : "text-saved"}`}>{!w.peak ? "No rain yet" : d > 0.15 ? `${d.toFixed(1)} m of water` : d > 0.03 ? "Only a little water" : "Stays dry"}</p>
+              <p className="mt-2 text-sm leading-snug text-dim">Its gutter should run {hit.fall < 5 ? "almost flat, so water moves slowly," : `downhill, dropping ${hit.fall} cm,`} towards {hit.drain || "the nearest drain"}, {num(hit.drainM)} m away.</p>
+              {d > 0.15 && w.now && !looking && <button disabled={busy} onClick={() => { setTool(hit.drainM > MANHOLE_REACH_M ? "nala" : "manhole"); setHit(null); }} className="primary mt-4 w-full py-2.5">{hit.drainM > MANHOLE_REACH_M ? "Build a nala here" : "Add a manhole here"}</button>}
+              <p className="mt-3 text-xs leading-snug text-dim">Gutters are worked out from the street and the slope of the ground. No public map of them exists.</p>
+            </>); })() : (() => { const s = L.meta.segments[hit.id], b = w.works.blockage[hit.id]; return (
+            <>
+              <p className="text-[13px] font-semibold text-dim">Drain, part {s.part ?? s.id + 1}, {num(s.lengthKm * 1000)} m</p><h2 className="text-lg font-bold leading-tight">{s.name}</h2>
+              {s.w && s.d ? <p className="mt-1 text-sm text-dim">{s.w} ft wide and {s.d} ft deep in the NED University survey</p> : null}
+              <div className="mt-3 flex justify-between text-sm"><span>Blocked{b === DEFAULTS.baseBlockage ? " (assumed)" : ""}</span><b className="num">{Math.round(b * 100)}%</b></div>
+              <div className="mt-1.5 h-2 overflow-hidden rounded bg-wash"><div className="h-full bg-damage transition-all duration-700" style={{ width: `${b * 100}%` }} /></div>
+              <p className="mt-3 text-sm text-dim num">Cleaning costs {rs(s.lengthKm * costs.clean)}{(L.plan.ranks[s.id]?.saved ?? 0) * k > 1e5 ? ` and saves about ${rs(L.plan.ranks[s.id].saved * k)}` : ""}.</p>
+              <button disabled={busy || looking || b === 0 || !w.now} onClick={() => cleanDrain(s.id)} className="primary mt-3 w-full py-2.5">{b === 0 ? "Clean" : "Clean this part"}</button>
+              <label className={`secondary mt-2 grid w-full cursor-pointer place-items-center py-2.5 text-sm focus-within:border-blue ${busy || looking || photo?.busy ? "pointer-events-none opacity-40" : ""}`}>Check a photo with AI<input type="file" accept="image/*" className="sr-only" onChange={e => { const f = e.target.files?.[0]; if (f) uploadPhoto(s.id, f); e.target.value = ""; }} /></label>
+              {photo && <div className="mt-3 flex items-start gap-3">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img src={photo.url} alt="Your photo of the drain" className="h-20 w-20 rounded-lg object-cover" />
+                <div className="flex-1 text-[13px] leading-snug">{photo.busy && "AI is reading the photo"}{photo.error && <span className="text-damage">{photo.error}</span>}{photo.result && (photo.result.is_drain ? <><b>{photo.result.blockage_percent}% blocked, {photo.result.main_material}</b><div className="text-dim">{photo.result.reason_en} Confidence: {photo.result.confidence}.</div></> : "This does not look like a drain, so nothing changed.")}</div>
+              </div>}
+            </>); })()}
+        </aside>
       )}
 
-      {/* MODALS */}
-      {(showSources || draft || brief) && (
-        <div className="absolute inset-0 z-20 bg-black/60 grid place-items-center p-6" onClick={closeModals}>
-          <div role="dialog" aria-modal="true" className="panel p-7 max-w-2xl w-full max-h-[85vh] overflow-auto scroll-thin rise" onClick={e => e.stopPropagation()}>
-            <div className="flex items-center justify-between">
-              <h2 className="text-xl font-bold">{showSources ? "Where the numbers come from" : draft ? "Assumptions you can change" : "Briefing for the Mayor"}</h2>
-              <div className="flex gap-4 text-sm">
-                {!showSources && brief?.text && <button onClick={() => navigator.clipboard.writeText(brief.text!)} className="quiet">Copy</button>}
-                <button onClick={closeModals} className="quiet" aria-label="Close">✕</button>
-              </div>
-            </div>
-            {showSources ? (
-              <>
-                <p className="mt-3 text-[15px] leading-relaxed text-paper/90">Rain falls on a grid of real ground heights (15 m squares in the 3D area). Water moves downhill, and nalas remove it up to their capacity. Damage follows how deep the water gets at each building.</p>
-                <p className="mt-2 text-[15px] leading-relaxed text-paper/90"><b>These are estimates, not measured losses.</b> How blocked the nalas are (85%), the Rs {valuePerM2.toLocaleString("en-IN")} per m² value and the repair costs are assumptions. Trust the ranking more than the exact rupees, and check on site before spending.</p>
-                <ul className="mt-4 space-y-2 text-sm">{SOURCES.map(([t, u]) => <li key={u}><a className="text-water hover:underline" href={u} target="_blank" rel="noreferrer">{t}</a></li>)}</ul>
-              </>
-            ) : draft ? (
-              <form onSubmit={e => { e.preventDefault(); applySettings(); }}>
-                <div className="mt-4 space-y-4 text-sm">
-                  {([["value", "Damage value per m² of ground floor (Rs)", "At 8,000, a 100 m² home with knee-deep water loses about Rs 2.6 lakh."], ["clean", "Cleaning cost per km of nala (Rs)", ""], ["build", "New nala cost per km (Rs)", ""]] as const).map(([k, label, hint]) => (
-                    <label key={k} className="block">{label}
-                      <input type="number" min={1} required value={draft[k] || ""} onChange={e => setDraft({ ...draft, [k]: +e.target.value })} className="mt-1.5 w-full rounded-lg bg-ink border border-line px-3 py-2.5 text-base num" />
-                      {hint && <span className="mt-1 block text-[13px] text-fog">{hint}</span>}
-                    </label>
-                  ))}
-                </div>
-                <button className="primary mt-6 px-5 py-2.5">Apply and re-rank</button>
-              </form>
-            ) : brief && (
-              <>
-                {brief.busy && <p className="mt-4 text-fog">Claude is writing the briefing. This can take up to a minute.</p>}
-                {brief.error && <p className="mt-4 text-[#ffb3c0]">{brief.error}</p>}
-                {brief.text && <><p className="mt-1 text-[13px] text-fog">Drafted by Claude from this simulation. Check it before sending.</p><BriefText text={brief.text} /></>}
-              </>
-            )}
-          </div>
-        </div>
-      )}
+      {(tool || note) && area && <div className="card rise absolute bottom-8 left-1/2 z-10 flex -translate-x-1/2 items-center gap-4 px-5 py-3 font-semibold" role="status">{note || (busy ? "Working out where the water goes" : tool === "manhole" ? `Tap a flooded street. One manhole costs ${rs(costs.manhole)}.` : "Tap a flooded place. The nala finds its own way to the nearest drain.")}{tool && !busy && <button onClick={() => setTool(null)} className="link text-sm">Done</button>}</div>}
+
+      {sheet === "about" && city && <About value={value} city={city} onAssume={() => setSheet("assume")} onClose={() => setSheet(null)} />}
+      {sheet === "assume" && <Assumptions value={value} costs={costs} onApply={applyAssumptions} onClose={() => setSheet(null)} />}
+      {sheet === "plan" && <PlanSheet areas={planAreas} next={nextArea ? { name: city!.areas.find(a => a.id === nextArea)!.name, go: () => openArea(nextArea) } : null} onClose={() => setSheet(null)} />}
     </div>
   );
+}
+
+function ringOf([a, b, c, d]: Box): [number, number][] { return [[a, b], [c, b], [c, d], [a, d], [a, b]]; }
+
+/** Street and drain names, repeated every 350 m or so. The background map drops most of them once it is tilted. */
+function addNames(m: MLMap, meta: AreaMeta, streets: Streets) {
+  const F = frame(meta.bounds), used = new Map<string, [number, number][]>(), features: any[] = [];
+  const put = (name: string, x: number, y: number, rank: number, drain: boolean) => {
+    const at = used.get(name) ?? []; if (at.some(p => Math.hypot(p[0] - x, p[1] - y) < 350)) return; at.push([x, y]); used.set(name, at);
+    features.push({ type: "Feature", properties: { name, rank, drain }, geometry: { type: "Point", coordinates: F.lngLat(x, y) } });
+  };
+  for (const g of meta.segments) { const c = g.coords[Math.floor(g.coords.length / 2)]; put(g.name, ...F.local(c[0], c[1]), 0, true); }
+  for (const p of streets.parts) { const name = streets.names[p[0]], n = (p.length - 6) / 2, i = 6 + 2 * Math.floor((n - 1) / 2); if (name) put(name, (p[i] + p[i + 2]) / 20, (p[i + 1] + p[i + 3]) / 20, p[1] + 1, false); }
+  m.addSource("names", { type: "geojson", data: { type: "FeatureCollection", features } });
+  m.addLayer({ id: "names", type: "symbol", source: "names", minzoom: 14, filter: ["any", ["get", "drain"], ["<=", ["get", "rank"], ["step", ["zoom"], 5, 15.5, 20]]],
+    layout: { "text-field": ["get", "name"], "text-font": ["Noto Sans Bold"], "text-size": ["case", ["get", "drain"], 13, ["<", ["get", "rank"], 5], 12.5, 11], "text-max-width": 9, "text-padding": 6, "symbol-sort-key": ["get", "rank"] },
+    paint: { "text-color": ["case", ["get", "drain"], "#0a4fa3", "#10243a"], "text-halo-color": "#fff", "text-halo-width": 1.8 } });
 }

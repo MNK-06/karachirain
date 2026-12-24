@@ -1,4 +1,4 @@
 "use client";
 import dynamic from "next/dynamic";
-const FloodApp = dynamic(() => import("@/components/FloodApp"), { ssr: false, loading: () => <div className="h-screen grid place-items-center text-fog">Loading Karachi</div> });
+const FloodApp = dynamic(() => import("@/components/FloodApp"), { ssr: false, loading: () => <div className="h-screen grid place-items-center text-dim">Loading Rainbill</div> });
 export default function Page() { return <FloodApp />; }

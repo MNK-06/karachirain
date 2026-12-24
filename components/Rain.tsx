@@ -20,7 +20,7 @@ export default function Rain({ on, heavy }: { on: boolean; heavy: boolean }) {
       if (target.current === 0 && level < 0.04) { raf = 0; level = 0; return; }
       const n = Math.floor(drops.length * level);
       for (let b = 0; b < 3; b++) { // three depth bands, one path each
-        ctx.beginPath(); ctx.strokeStyle = `rgba(190,222,236,${0.22 + b * 0.14})`; ctx.lineWidth = 0.9 + b * 0.5;
+        ctx.beginPath(); ctx.strokeStyle = `rgba(255,255,255,${0.3 + b * 0.16})`; ctx.lineWidth = 0.9 + b * 0.5;
         for (let i = b; i < n; i += 3) {
           const d = drops[i]; const v = 0.7 + b * 0.35 + d.z * 0.4;
           d.y += v * dt * 1.7; d.x -= v * dt * 0.16;
