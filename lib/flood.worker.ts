@@ -9,8 +9,6 @@ self.onmessage = async (e: MessageEvent) => {
   const m = e.data;
   if (m.type === "init") {
     model = new AreaModel(new Float32Array(m.ground), m.meta, m.bCell, m.bArea, m.valuePerM2); post({ type: "ready" });
-  } else if (m.type === "value") {
-    model.valuePerM2 = m.valuePerM2;
   } else if (m.type === "rain") {
     // Plays the rain. It sends the deepest water so far, so what you see only ever rises.
     const t = ++token; model.start(m.rain, m.works);

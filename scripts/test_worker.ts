@@ -5,7 +5,9 @@ const out: any[] = []; (globalThis as any).self = { postMessage: (m: any) => { o
 const ok = (name: string, t: boolean) => { console.log(t ? "ok  " : "FAIL", name); if (!t) process.exitCode = 1; };
 async function main() {
   await import("../lib/flood.worker"); const on = (globalThis as any).self.onmessage; const root = "public/data/areas/";
+  const only = process.argv.slice(2); // area ids, or nothing for all of them
   for (const { id } of JSON.parse(readFileSync("public/data/city/meta.json", "utf8")).areas) {
+    if (only.length && !only.includes(id)) continue;
     const raw = (f: string) => { const b = readFileSync(root + id + "/" + f); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer; };
     const meta = JSON.parse(readFileSync(root + id + "/meta.json", "utf8")), plan = JSON.parse(readFileSync(root + id + "/plan.json", "utf8")), b = readBuildings(raw("buildings.bin"));
     await on({ data: { type: "init", ground: raw("ground.bin"), meta, bCell: b.cell, bArea: b.area, valuePerM2: DEFAULTS.valuePerM2 } });

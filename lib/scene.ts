@@ -208,10 +208,10 @@ export function createScene(map: MLMap, meta: AreaMeta, b: Buildings, streets: S
       };
       const draw = (name: string) => { if (!counts[name]) return; const u = use(name); if (name === "drain" || name === "nala") { gl.uniform1i(u("uSel"), sel); gl.uniform1f(u("uGrow"), growLen * Math.min(1, (now - growAt) / 1800)); if (name === "nala") { gl.uniform1f(u("uGhost"), .5); gl.disable(gl.DEPTH_TEST); gl.drawElements(gl.TRIANGLES, counts[name], gl.UNSIGNED_INT, 0); gl.enable(gl.DEPTH_TEST); } gl.uniform1f(u("uGhost"), 1); } gl.drawElements(gl.TRIANGLES, counts[name], gl.UNSIGNED_INT, 0); };
       gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.depthMask(true); gl.disable(gl.CULL_FACE); gl.disable(gl.STENCIL_TEST); gl.disable(gl.BLEND);
-      const sk=(window as any).__skip??""; if(!sk.includes("build")){use("build"); gl.drawElements(gl.TRIANGLES, nBuild, gl.UNSIGNED_INT, 0);}
+      use("build"); gl.drawElements(gl.TRIANGLES, nBuild, gl.UNSIGNED_INT, 0);
       gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
-      if(!sk.includes("water")){use("water"); gl.drawElements(gl.TRIANGLES, nWater, gl.UNSIGNED_INT, 0);}
-      if(!sk.includes("gutter")) draw("gutter"); draw("drain"); draw("nala"); draw("hole"); draw("fence");
+      use("water"); gl.drawElements(gl.TRIANGLES, nWater, gl.UNSIGNED_INT, 0);
+      draw("gutter"); draw("drain"); draw("nala"); draw("hole"); draw("fence");
       gl.bindVertexArray(null); gl.depthMask(true); map.triggerRepaint(); // keeps the water moving
     },
     onRemove() { on = false; Object.values(prog).forEach(q => gl.deleteProgram(q.p)); Object.values(vao).forEach(v => gl.deleteVertexArray(v)); Object.values(tex).forEach(t => gl.deleteTexture(t)); Object.values(buffers).flat().forEach(q => gl.deleteBuffer(q)); },

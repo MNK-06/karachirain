@@ -67,3 +67,11 @@ button:disabled { cursor: default; }
   .sheet-back { position: static; background: none; }
   .no-print { display: none !important; }
 }
+
+/* the AI assistant's voice */
+.voice i { width: 3px; height: 6px; border-radius: 2px; background: currentColor; }
+.voice.on i { animation: voice .7s ease-in-out infinite alternate; }
+.voice.on i:nth-child(2) { animation-delay: -.35s; }
+.voice.on i:nth-child(3) { animation-delay: -.15s; }
+@keyframes voice { from { height: 5px; } to { height: 18px; } }
+@media (prefers-reduced-motion: reduce) { .voice.on i { animation: none; height: 14px; } }

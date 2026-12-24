@@ -1,8 +1,8 @@
 export const DEFAULTS = {
-  valuePerM2: 8000,        // Rs lost per m2 of ground floor at full damage (assumption; knee-deep 100 m2 home ~ Rs 2.6 lakh)
-  cleanCostPerKm: 10_000_000, // Rs to desilt, haul away waste and clear 1 km of drain (estimate)
-  newDrainCostPerKm: 60_000_000, // Rs to build 1 km of new nala (estimate)
-  manholeCost: 500_000,    // Rs for one street manhole with a grate and its pipe (estimate)
+  valuePerM2: 3000,        // Rs lost per m2 of ground floor at full damage (assumption: a knee-deep 100 m2 home loses about Rs 1 lakh)
+  cleanCostPerKm: 4_000_000, // Rs to desilt and haul away the waste from 1 km of drain (assumption: Rs 4,000 a metre)
+  newDrainCostPerKm: 30_000_000, // Rs to build 1 km of neighbourhood nala (assumption: Rs 30,000 a metre)
+  manholeCost: 200_000,    // Rs for one street manhole with a grate and its pipe (assumption)
   baseBlockage: 0.85,      // how blocked the drains are before any fix (assumption, matches 2020 reports of dumping)
 };
 export const RAIN_PRESETS = [

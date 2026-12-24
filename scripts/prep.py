@@ -17,7 +17,7 @@ N_AREAS = 8
 # ---------- shared model (mirrors app/lib/sim.ts) ----------
 CURVE_D = [0, 0.5, 1, 1.5, 2, 3, 4, 5, 6]
 CURVE_F = [0, 0.33, 0.49, 0.62, 0.72, 0.87, 0.93, 0.98, 1.0]  # JRC Asia residential (approx.)
-VALUE_PER_M2 = 8000  # Rs per m2 of ground floor: set so a knee-deep 100 m2 home loses about Rs 2.6 lakh (assumption, editable in app)
+VALUE_PER_M2 = 3000  # Rs per m2 of ground floor: a knee-deep 100 m2 home loses about Rs 1 lakh (assumption, same as lib/config.ts)
 CAP_MM_15 = {"river": 120, "stream": 120, "canal": 64, "drain": 40, "ditch": 20}
 STREET_MM = 1.2      # side street drains feeding each nala, mm per step
 CATCH_M = 1200       # how far side drains reach from a nala
@@ -162,7 +162,7 @@ def main():
     sb_, sc_, sw_ = (np.bincount(inv, weights=v) for v in (dmg, dmg_c, wet.astype(float))); far = np.bincount(inv, weights=dmg * (drain_m[r, c] > 450)) / np.maximum(sb_, 1)
     feats = []; cut = np.sort(sb_)[::-1][:700][-1]
     for i, k in enumerate(uk):
-        if sb_[i] < max(cut, 2e7): continue
+        if sb_[i] < max(cut, 7.5e6): continue
         q0, r0 = k // 2000 - 500, k % 2000 - 1000; cx, cy = 1.5 * R * q0, R * math.sqrt(3) * (r0 + q0 / 2)
         ring = [[round(CITY[0] + (cx + R * .96 * math.cos(math.pi / 3 * a)) / (M * MLAT), 5), round(CITY[1] + (cy + R * .96 * math.sin(math.pi / 3 * a)) / M, 5)] for a in range(7)]
         lon, lat = CITY[0] + cx / (M * MLAT), CITY[1] + cy / M; cut_by = 1 - sc_[i] / sb_[i]

@@ -1,7 +1,7 @@
 "use client";
-import { useState } from "react";
 import { num, rs } from "@/lib/config";
 import { WATER_SCALE } from "@/lib/scene";
+import { damageFraction } from "@/lib/sim";
 
 export type Costs = { clean: number; build: number; manhole: number };
 export type PlanArea = { id: string; name: string; first: { rs: number; wet: number }; now: { rs: number; wet: number }; items: { title: string; where: string; cost: number; saved: number }[] };
@@ -11,11 +11,8 @@ const SOURCES = [
   ["Streets, buildings and rivers: Overture Maps (OpenStreetMap, Microsoft and others)", "https://docs.overturemaps.org/getting-data/"],
   ["Ground heights: Copernicus GLO-30 DEM (ESA)", "https://registry.opendata.aws/copernicus-dem/"],
   ["August 2020 rain, 223.5 mm in a day", "https://en.wikipedia.org/wiki/2020_Karachi_floods"],
-  ["Monsoon 2020 rainfall report, Pakistan Meteorological Department", "https://cdpc.pmd.gov.pk/Monsoon%202020%20Rainfall%20Report.pdf"],
-  ["Survey of the 2020 monsoon, IBA Karachi", "https://economics.iba.edu.pk/files/priliminary-survey-on-monsoon-rain.pdf"],
   ["Damage by water depth: EU Joint Research Centre", "https://publications.jrc.ec.europa.eu/repository/handle/JRC105688"],
-  ["Drain costs: Orangi Rs 15 bn, Gujjar Rs 14.85 bn (Dawn, 2022)", "https://www.dawn.com/news/1698537"],
-  ["2020 emergency drain cleaning, World Bank SWEEP project (Dawn)", "https://dawn.com/news/1568038/pre-drone-survey-of-38-storm-water-drains-in-city-conducted-under-wb-project-meeting-told"],
+  ["Background street map: OpenFreeMap (OpenStreetMap data)", "https://openfreemap.org"],
 ] as const;
 
 function Sheet({ title, onClose, wide, children }: { title: string; onClose: () => void; wide?: boolean; children: React.ReactNode }) {
@@ -29,7 +26,7 @@ function Sheet({ title, onClose, wide, children }: { title: string; onClose: () 
   );
 }
 
-export function About({ value, city, onAssume, onClose }: { value: number; city: { streets: number; buildings: number; drainKm: number; surveyKm: number }; onAssume: () => void; onClose: () => void }) {
+export function About({ value, city, onClose }: { value: number; city: { streets: number; buildings: number; drainKm: number; surveyKm: number }; onClose: () => void }) {
   return (
     <Sheet title="About the numbers" onClose={onClose}>
       <div className="mt-3 space-y-3 text-[15px] leading-relaxed">
@@ -37,24 +34,33 @@ export function About({ value, city, onAssume, onClose }: { value: number; city:
         <p><b>These are estimates, not measured losses.</b> We assume drains start 85% blocked, a building loses up to Rs {num(value)} per m² of ground floor, and a manhole takes in 50 litres a second and needs a drain within 500 m. Use them to compare places and fixes, and survey a site before spending.</p>
         <p><b>Street gutters are worked out, not surveyed.</b> No public map of them exists, so each one follows its street downhill. A new nala or manhole is a first sketch, and we assume the drain it joins can carry the extra water.</p>
         <p>Building outlines are real. Where a height is not known we use 7 m. Water is drawn {WATER_SCALE} times deeper so you can see it.</p>
+        <p>The AI assistant reads out the results of this model in the voice of your browser.</p>
       </div>
-      <button onClick={onAssume} className="secondary mt-5 px-4 py-2 text-sm">Change the assumptions</button>
       <h3 className="mt-6 font-bold">Sources</h3>
       <ul className="mt-2 space-y-1.5 text-sm">{SOURCES.map(([t, u]) => <li key={u}><a className="link" href={u} target="_blank" rel="noreferrer">{t}</a></li>)}</ul>
     </Sheet>
   );
 }
 
-export function Assumptions({ value, costs, onApply, onClose }: { value: number; costs: Costs; onApply: (v: number, c: Costs) => void; onClose: () => void }) {
-  const [d, setD] = useState({ value, ...costs });
+/** Where the money comes from, told with the numbers of the place on screen. */
+export function Money({ place, damage, wet, value, costs, items, onClose }: { place: string; damage: number; wet: number; value: number; costs: Costs; items: PlanArea["items"]; onClose: () => void }) {
+  const last = items[items.length - 1];
   return (
-    <Sheet title="Change the assumptions" onClose={onClose}>
-      <form className="mt-4 space-y-4 text-sm" onSubmit={e => { e.preventDefault(); onApply(d.value, { clean: d.clean, build: d.build, manhole: d.manhole }); }}>
-        {([["value", "Most a building can lose, Rs per m² of ground floor"], ["clean", "Cleaning 1 km of drain, Rs"], ["build", "Building 1 km of new nala, Rs"], ["manhole", "One manhole with its pipe, Rs"]] as const).map(([k, label]) => (
-          <label key={k} className="block font-semibold">{label}<input type="number" min={1} required value={d[k] || ""} onChange={e => setD({ ...d, [k]: +e.target.value })} className="num mt-1.5 w-full rounded-lg border border-line bg-white px-3 py-2.5 text-base font-normal" /></label>
-        ))}
-        <button className="primary px-6 py-2.5 text-base">Use these</button>
-      </form>
+    <Sheet title="Where does this money come from?" onClose={onClose}>
+      <div className="mt-3 space-y-3 text-[15px] leading-relaxed">
+        <p>It is what people lose when water gets inside their building: floors, walls, wiring, furniture, fridges. We work it out for each building, then add them all up.</p>
+        <h3 className="pt-1 font-bold">One home of 100 m²</h3>
+        <table className="num w-full text-left text-sm"><thead><tr className="border-b border-line text-dim"><th className="py-1.5 font-semibold">Water inside</th><th className="font-semibold">Share lost</th><th className="text-right font-semibold">Loss</th></tr></thead>
+          <tbody>{([[0.25, "Shin deep"], [0.5, "Knee deep"], [1, "Waist deep"], [2, "Over your head"]] as const).map(([d, t]) => <tr key={d} className="border-b border-line/60"><td className="py-2">{t}, {d} m</td><td>{Math.round(damageFraction(d) * 100)}%</td><td className="text-right font-semibold text-damage">{rs(damageFraction(d) * 100 * value)}</td></tr>)}</tbody></table>
+        <p className="text-sm text-dim">Floor area × Rs {num(value)} per m² × share lost. The share comes from the European Commission’s flood figures for homes in Asia, and we treat every building like a home. The Rs {num(value)} is our assumption.</p>
+        <h3 className="pt-1 font-bold">All of {place}</h3>
+        <p className="num">{num(wet)} buildings get water inside. They lose about {rs(damage / Math.max(wet, 1))} each on average. Together that is <b className="text-damage">{rs(damage)}</b>.</p>
+        <h3 className="pt-1 font-bold">What a fix saves</h3>
+        <p>We run the same rain twice, once without the fix and once with it. The damage that disappears is the saving.{last && last.saved > 0 ? ` Your last fix here, "${last.title}", saves ${rs(last.saved)}.` : ""}</p>
+        <h3 className="pt-1 font-bold">What a fix costs</h3>
+        <p>Its length or number times a price. Cleaning a drain is {rs(costs.clean)} per km, a new nala is {rs(costs.build)} per km, and a manhole is {rs(costs.manhole)}. These are our estimates, not contract rates.</p>
+        <p className="text-sm text-dim">Not counted: lost work days, traffic, power cuts, cars, damaged roads, and deaths. These totals have not been checked against real 2020 losses, so use them to compare places and fixes.</p>
+      </div>
     </Sheet>
   );
 }
